@@ -52,6 +52,16 @@ export interface Translations {
   previewQuickTab: string;
   previewFullTab: string;
   previewOriginalTab: string;
+  sideBySideCompressedLabel: string;
+  sideBySideOriginalLabel: string;
+  syncPlay: string;
+  syncPause: string;
+  syncRestart: string;
+  audioSourceLabel: string;
+  audioCompressed: string;
+  audioOriginal: string;
+  audioMuted: string;
+  preparingClip: string;
   previewClipBadge: string;
   estimatedSizeLabel: string;
   estimatedReductionLabel: string;

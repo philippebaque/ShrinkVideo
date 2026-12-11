@@ -38,6 +38,15 @@ export interface VideoInfo {
   presets: SizePreset[];
 }
 
+export interface OriginalPreviewResult {
+  batchId: string;
+  previewPath: string;
+  startSecs: number;
+  clipDurationSecs: number;
+  width: number;
+  height: number;
+}
+
 export interface PreviewClipResult {
   batchId: string;
   presetId: string;

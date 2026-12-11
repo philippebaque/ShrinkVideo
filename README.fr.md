@@ -5,14 +5,14 @@
 Application multiplateforme réalisée en **Rust** et **Tauri** pour compresser vos vidéos volumineuses (2 Go+ en 4K ou formats lourds) vers des fichiers MP4 de quelques dizaines ou centaines de Mo, adaptés à l'envoi et l'encodage sur **POD**.
 
 - **Auteur :** Philippe BAQUÉ (`philippe@baque.fr`)
-- **Version :** `0.2.0`
+- **Version :** `0.3.0`
 - **Date de création :** `2026-12-11`
 
 ## Fonctionnalités
 
 - Analyse automatique de la vidéo source (taille, définition, durée, images/s, codecs, débit).
 - Proposition de plusieurs tailles cibles (par ex. `25 Mo`, `50 Mo`, `100 Mo`, `250 Mo`, `500 Mo`) et saisie d'une taille personnalisée en Mo.
-- Génération immédiate d'un aperçu d'environ 10 secondes pour toutes les tailles proposées afin de visualiser le rendu et le pourcentage de compression sans attendre l'encodage complet.
+- Génération immédiate d'un aperçu d'environ 20 secondes pour toutes les tailles proposées avec lecture synchronisée côte à côte (version compressée à gauche, originale à droite) avant l'encodage complet.
 - Encodage MP4 H.264 (`yuv420p`) + AAC avec `+faststart` en 2 passes pour une taille précise et une lecture immédiate sur POD.
 - Détection automatique de nouvelle version avec fenêtre proposant d'ouvrir le lien de téléchargement et de quitter l'application.
 - Interface multilingue (Français, Anglais, Allemand, Espagnol, Italien) avec bouton d'aide intégré.

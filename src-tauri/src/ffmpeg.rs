@@ -11,8 +11,8 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::models::{
-    CompressionProgress, CompressionRequest, CompressionResult, FfmpegStatus, PreviewClipResult,
-    PreviewPresetTarget, SizePreset, VideoInfo,
+    CompressionProgress, CompressionRequest, CompressionResult, FfmpegStatus,
+    OriginalPreviewResult, PreviewClipResult, PreviewPresetTarget, SizePreset, VideoInfo,
 };
 
 const MIB: f64 = 1024.0 * 1024.0;
@@ -920,16 +920,135 @@ pub fn compress_video(
     })
 }
 
+const PREVIEW_DURATION_SECS: f64 = 20.0;
+
 pub fn compute_preview_window(duration_secs: f64) -> (f64, f64) {
     if duration_secs <= 0.0 {
-        return (0.0, 10.0);
+        return (0.0, PREVIEW_DURATION_SECS);
     }
-    if duration_secs <= 12.0 {
-        return (0.0, duration_secs.min(10.0));
+    if duration_secs <= PREVIEW_DURATION_SECS + 2.0 {
+        return (0.0, duration_secs.min(PREVIEW_DURATION_SECS));
     }
-    let start = (duration_secs * 0.15).min((duration_secs - 10.0).max(0.0));
+    let start = (duration_secs * 0.15).min((duration_secs - PREVIEW_DURATION_SECS).max(0.0));
     let start_rounded = (start * 10.0).round() / 10.0;
-    (start_rounded, 10.0)
+    (start_rounded, PREVIEW_DURATION_SECS)
+}
+
+fn run_cancellable_ffmpeg(
+    ffmpeg_path: &Path,
+    args: &[String],
+    output_path: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    configure_command(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start ffmpeg preview: {e}"))?;
+
+    loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(output_path);
+            return Err("CANCELLED".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(exit_status)) => {
+                if !exit_status.success() {
+                    let _ = fs::remove_file(output_path);
+                    return Err(format!("ffmpeg preview exited with status {exit_status}"));
+                }
+                return Ok(());
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(60)),
+            Err(e) => {
+                let _ = fs::remove_file(output_path);
+                return Err(format!("Error waiting for preview ffmpeg: {e}"));
+            }
+        }
+    }
+}
+
+pub fn generate_original_preview_clip(
+    app: &AppHandle,
+    info: &VideoInfo,
+    batch_id: &str,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<OriginalPreviewResult, String> {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err("CANCELLED".to_string());
+    }
+
+    let status = locate_binaries(Some(app));
+    let ffmpeg_str = status
+        .ffmpeg_path
+        .ok_or_else(|| "FFMPEG_MISSING: ffmpeg binary not found".to_string())?;
+    let ffmpeg_path = Path::new(&ffmpeg_str);
+
+    let (start_secs, clip_duration_secs) = compute_preview_window(info.duration_secs);
+    let (out_w, out_h) = compute_output_dimensions(info.width, info.height, 0);
+
+    let work_dir = temp_workspace_dir().join("previews");
+    fs::create_dir_all(&work_dir)
+        .map_err(|e| format!("Cannot create preview directory: {e}"))?;
+
+    let preview_path = work_dir.join(format!("{batch_id}_original.mp4"));
+    let vf_arg = format!("scale={out_w}:{out_h},setsar=1");
+
+    let mut args = vec![
+        "-y".to_string(),
+        "-ss".to_string(),
+        format!("{start_secs:.2}"),
+        "-i".to_string(),
+        info.path.clone(),
+        "-t".to_string(),
+        format!("{clip_duration_secs:.2}"),
+        "-vf".to_string(),
+        vf_arg,
+        "-c:v".to_string(),
+        "libx264".to_string(),
+        "-preset".to_string(),
+        "ultrafast".to_string(),
+        "-crf".to_string(),
+        "15".to_string(),
+        "-pix_fmt".to_string(),
+        "yuv420p".to_string(),
+    ];
+
+    if info.has_audio {
+        args.extend([
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            "192k".to_string(),
+            "-ac".to_string(),
+            "2".to_string(),
+        ]);
+    } else {
+        args.push("-an".to_string());
+    }
+
+    args.extend([
+        "-movflags".to_string(),
+        "+faststart".to_string(),
+        preview_path.to_string_lossy().to_string(),
+    ]);
+
+    run_cancellable_ffmpeg(ffmpeg_path, &args, &preview_path, cancel_flag)?;
+
+    Ok(OriginalPreviewResult {
+        batch_id: batch_id.to_string(),
+        preview_path: preview_path.to_string_lossy().to_string(),
+        start_secs,
+        clip_duration_secs,
+        width: out_w,
+        height: out_h,
+    })
 }
 
 pub fn generate_preview_clip(
@@ -1016,38 +1135,7 @@ pub fn generate_preview_clip(
         preview_path.to_string_lossy().to_string(),
     ]);
 
-    let mut cmd = Command::new(ffmpeg_path);
-    cmd.args(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    configure_command(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start ffmpeg preview: {e}"))?;
-
-    loop {
-        if cancel_flag.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_file(&preview_path);
-            return Err("CANCELLED".to_string());
-        }
-        match child.try_wait() {
-            Ok(Some(exit_status)) => {
-                if !exit_status.success() {
-                    let _ = fs::remove_file(&preview_path);
-                    return Err(format!("ffmpeg preview exited with status {exit_status}"));
-                }
-                break;
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(60)),
-            Err(e) => {
-                let _ = fs::remove_file(&preview_path);
-                return Err(format!("Error waiting for preview ffmpeg: {e}"));
-            }
-        }
-    }
+    run_cancellable_ffmpeg(ffmpeg_path, &args, &preview_path, cancel_flag)?;
 
     let preview_bytes = fs::metadata(&preview_path)
         .map_err(|e| format!("Preview file missing: {e}"))?
@@ -1057,9 +1145,9 @@ pub fn generate_preview_clip(
     let safe_total = info.duration_secs.max(safe_clip);
     let extrapolated = ((preview_bytes as f64) * (safe_total / safe_clip)) as u64;
     let target_bytes = (target.target_size_mb as f64 * MIB) as u64;
-    // Blend target size with observed 10s sample extrapolation for a realistic full-video estimate
+    // Blend target size with observed 20s sample extrapolation for a realistic full-video estimate
     let estimated_total_bytes = if extrapolated > 0 {
-        ((extrapolated as f64 * 0.4) + (target_bytes as f64 * 0.6)) as u64
+        ((extrapolated as f64 * 0.45) + (target_bytes as f64 * 0.55)) as u64
     } else {
         target_bytes
     };
@@ -1150,7 +1238,8 @@ mod tests {
     #[test]
     fn test_compute_preview_window() {
         assert_eq!(compute_preview_window(6.5), (0.0, 6.5));
-        assert_eq!(compute_preview_window(120.0), (18.0, 10.0));
-        assert_eq!(compute_preview_window(15.0), (2.3, 10.0));
+        assert_eq!(compute_preview_window(20.0), (0.0, 20.0));
+        assert_eq!(compute_preview_window(120.0), (18.0, 20.0));
+        assert_eq!(compute_preview_window(25.0), (3.8, 20.0));
     }
 }

@@ -54,6 +54,17 @@ pub struct PreviewPresetTarget {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OriginalPreviewResult {
+    pub batch_id: String,
+    pub preview_path: String,
+    pub start_secs: f64,
+    pub clip_duration_secs: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreviewClipResult {
     pub batch_id: String,
     pub preset_id: String,

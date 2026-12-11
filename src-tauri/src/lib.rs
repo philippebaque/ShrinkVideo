@@ -61,7 +61,24 @@ async fn generate_previews_batch(
     }
 
     tauri::async_runtime::spawn_blocking(move || {
-        let queue = Mutex::new(VecDeque::from(targets));
+        enum PreviewTask {
+            Original,
+            Compressed(PreviewPresetTarget),
+        }
+
+        let mut tasks: Vec<PreviewTask> = Vec::with_capacity(targets.len() + 1);
+        // Put original reference clip and first (recommended) compressed preset at the front
+        // so both side-by-side players become ready immediately in parallel
+        let mut iter = targets.into_iter();
+        if let Some(first) = iter.next() {
+            tasks.push(PreviewTask::Compressed(first));
+        }
+        tasks.push(PreviewTask::Original);
+        for t in iter {
+            tasks.push(PreviewTask::Compressed(t));
+        }
+
+        let queue = Mutex::new(VecDeque::from(tasks));
         let worker_count = 2usize;
 
         std::thread::scope(|scope| {
@@ -76,22 +93,35 @@ async fn generate_previews_batch(
                     if cancel_ref.load(Ordering::Relaxed) {
                         break;
                     }
-                    let next_target = {
+                    let next_task = {
                         let mut q = match queue_ref.lock() {
                             Ok(g) => g,
                             Err(_) => break,
                         };
                         q.pop_front()
                     };
-                    let Some(target) = next_target else {
+                    let Some(task) = next_task else {
                         break;
                     };
 
-                    if let Ok(result) =
-                        ffmpeg::generate_preview_clip(app_ref, info_ref, batch_ref, &target, cancel_ref)
-                    {
-                        if !cancel_ref.load(Ordering::Relaxed) {
-                            let _ = app_ref.emit("preview-ready", result);
+                    match task {
+                        PreviewTask::Original => {
+                            if let Ok(orig) = ffmpeg::generate_original_preview_clip(
+                                app_ref, info_ref, batch_ref, cancel_ref,
+                            ) {
+                                if !cancel_ref.load(Ordering::Relaxed) {
+                                    let _ = app_ref.emit("original-preview-ready", orig);
+                                }
+                            }
+                        }
+                        PreviewTask::Compressed(target) => {
+                            if let Ok(result) = ffmpeg::generate_preview_clip(
+                                app_ref, info_ref, batch_ref, &target, cancel_ref,
+                            ) {
+                                if !cancel_ref.load(Ordering::Relaxed) {
+                                    let _ = app_ref.emit("preview-ready", result);
+                                }
+                            }
                         }
                     }
                 });
