@@ -26,6 +26,7 @@ export interface Translations {
   recommendedBadge: string;
   previewGenerating: string;
   previewReady10s: string;
+  previewClickHint: string;
   previewCustom10s: string;
   customSizeLabel: string;
   customSizeUnit: string;
@@ -57,6 +58,9 @@ export interface Translations {
   syncPlay: string;
   syncPause: string;
   syncRestart: string;
+  playSourceLabel: string;
+  switchABLabel: string;
+  activePlaybackTag: string;
   audioSourceLabel: string;
   audioCompressed: string;
   audioOriginal: string;

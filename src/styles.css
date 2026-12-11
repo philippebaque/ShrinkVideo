@@ -1245,10 +1245,60 @@ button {
   border-radius: 12px;
   overflow: hidden;
   min-height: 240px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
-.compare-pane.compressed-pane {
-  border-color: rgba(16, 185, 129, 0.45);
+.compare-pane.active-compressed {
+  border-color: var(--success);
+  box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.35);
+}
+
+.compare-pane.active-original {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(79, 124, 255, 0.35);
+}
+
+.ab-toggle-group {
+  display: inline-flex;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.ab-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ab-btn.active-compressed {
+  background: var(--success);
+  color: #052e21;
+}
+
+.ab-btn.active-original {
+  background: var(--accent);
+  color: #fff;
+}
+
+.active-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: #9bb8ff;
+}
+
+.active-pill.compressed {
+  background: var(--success-soft);
+  color: #34d399;
 }
 
 .compare-pane-header {

@@ -6,6 +6,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
+  ArrowLeftRight,
   CheckCircle2,
   Download,
   Eye,
@@ -23,6 +24,7 @@ import {
   Trash2,
   UploadCloud,
   Volume2,
+  VolumeX,
   XCircle,
 } from "lucide-react";
 
@@ -36,6 +38,7 @@ import {
   Language,
   OriginalPreviewResult,
   PreviewClipResult,
+  SizePreset,
   UpdateInfo,
   VideoInfo,
 } from "./types";
@@ -94,20 +97,22 @@ export function App() {
   const [twoPass, setTwoPass] = useState<boolean>(true);
   const [speedPreset, setSpeedPreset] = useState<string>("medium");
 
+  // On-demand 20s preview state (only encodes the clicked target size!)
   const activeBatchIdRef = useRef<string>("");
   const [previewsById, setPreviewsById] = useState<Record<string, PreviewClipResult>>({});
+  const [encodingPreviewId, setEncodingPreviewId] = useState<string | null>(null);
   const [originalPreview, setOriginalPreview] = useState<OriginalPreviewResult | null>(null);
-  const [generatingPreviews, setGeneratingPreviews] = useState(false);
-  const [generatingCustomPreview, setGeneratingCustomPreview] = useState(false);
+  const [encodingOriginal, setEncodingOriginal] = useState(false);
+  const originalPromiseRef = useRef<Promise<OriginalPreviewResult | null> | null>(null);
 
-  // Side-by-side synchronized playback state
+  // Alternating A/B playback state (strictly one video plays at a time)
   const compressedVideoRef = useRef<HTMLVideoElement | null>(null);
   const originalVideoRef = useRef<HTMLVideoElement | null>(null);
-  const syncLockRef = useRef(false);
-  const [syncPlaying, setSyncPlaying] = useState(false);
-  const [syncTime, setSyncTime] = useState(0);
-  const [syncDuration, setSyncDuration] = useState(20);
-  const [audioSource, setAudioSource] = useState<"compressed" | "original" | "muted">("compressed");
+  const [activeSide, setActiveSide] = useState<"compressed" | "original">("compressed");
+  const [activePlaying, setActivePlaying] = useState(false);
+  const [playTime, setPlayTime] = useState(0);
+  const [playDuration, setPlayDuration] = useState(20);
+  const [muted, setMuted] = useState(false);
 
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [progress, setProgress] = useState<CompressionProgress | null>(null);
@@ -164,107 +169,124 @@ export function App() {
     const unlistenProgress = listen<CompressionProgress>("compression-progress", (event) => {
       setProgress(event.payload);
     });
-    const unlistenOriginal = listen<OriginalPreviewResult>("original-preview-ready", (event) => {
-      const orig = event.payload;
-      if (orig.batchId !== activeBatchIdRef.current) return;
-      setOriginalPreview(orig);
-      setSyncDuration(orig.clipDurationSecs);
-    });
-    const unlistenPreview = listen<PreviewClipResult>("preview-ready", (event) => {
-      const clip = event.payload;
-      if (clip.batchId !== activeBatchIdRef.current) return;
-      setPreviewsById((prev) => ({
-        ...prev,
-        [clip.presetId]: clip,
-      }));
-    });
-    const unlistenBatchDone = listen<string>("preview-batch-done", (event) => {
-      if (event.payload === activeBatchIdRef.current) {
-        setGeneratingPreviews(false);
-      }
-    });
-
     return () => {
       unlistenProgress.then((fn) => fn());
-      unlistenOriginal.then((fn) => fn());
-      unlistenPreview.then((fn) => fn());
-      unlistenBatchDone.then((fn) => fn());
     };
   }, []);
 
-  const startBatchPreviews = useCallback(
-    async (info: VideoInfo, heightOpt: string, keepOriginal: boolean) => {
-      const batchId = createId("prev");
-      activeBatchIdRef.current = batchId;
-      setPreviewsById({});
-      if (!keepOriginal) {
-        setOriginalPreview(null);
+  const ensureOriginalPreview = useCallback(
+    (info: VideoInfo, batchId: string): Promise<OriginalPreviewResult | null> => {
+      if (originalPreview && originalPreview.batchId === batchId) {
+        return Promise.resolve(originalPreview);
       }
-      setSyncPlaying(false);
-      setSyncTime(0);
-      setGeneratingPreviews(true);
+      if (originalPromiseRef.current) {
+        return originalPromiseRef.current;
+      }
 
-      const cap = parseMaxHeightOption(heightOpt);
-      const orderedPresets = [...info.presets].sort(
-        (a, b) => Number(b.recommended) - Number(a.recommended),
-      );
-      const targets = orderedPresets.map((p) => ({
-        presetId: p.id,
-        targetSizeMb: p.targetSizeMb,
-        maxHeight: cap,
-      }));
+      setEncodingOriginal(true);
+      const promise = invoke<OriginalPreviewResult>("generate_original_preview", {
+        batchId,
+        videoInfo: info,
+      })
+        .then((orig) => {
+          if (activeBatchIdRef.current === batchId) {
+            setOriginalPreview(orig);
+            setPlayDuration(orig.clipDurationSecs);
+          }
+          return orig;
+        })
+        .catch(() => null)
+        .finally(() => {
+          if (activeBatchIdRef.current === batchId) {
+            setEncodingOriginal(false);
+          }
+          originalPromiseRef.current = null;
+        });
+
+      originalPromiseRef.current = promise;
+      return promise;
+    },
+    [originalPreview],
+  );
+
+  const requestTargetPreview = useCallback(
+    async (info: VideoInfo, presetId: string, targetSizeMb: number, heightOpt: string) => {
+      const batchId = activeBatchIdRef.current || createId("prev");
+      activeBatchIdRef.current = batchId;
+
+      setErrorMsg(null);
+      setEncodingPreviewId(presetId);
+
+      // Ensure the single 20s original reference clip exists for side-by-side A/B comparison
+      void ensureOriginalPreview(info, batchId);
 
       try {
-        await invoke("generate_previews_batch", {
+        const clip = await invoke<PreviewClipResult>("generate_single_preview", {
           batchId,
           videoInfo: info,
-          targets,
+          target: {
+            presetId,
+            targetSizeMb,
+            maxHeight: parseMaxHeightOption(heightOpt),
+          },
         });
-      } catch {
         if (activeBatchIdRef.current === batchId) {
-          setGeneratingPreviews(false);
+          setPreviewsById((prev) => ({ ...prev, [presetId]: clip }));
+          setPlayDuration(clip.clipDurationSecs);
         }
-      }
-    },
-    [],
-  );
-
-  const loadVideoPath = useCallback(
-    async (path: string) => {
-      setErrorMsg(null);
-      setInspecting(true);
-      await invoke("cancel_previews").catch(() => {});
-      try {
-        const info = await invoke<VideoInfo>("inspect_video", { path });
-        setVideoInfo(info);
-        setVariants([]);
-        setActiveVariantId(null);
-        setMaxHeight("auto");
-        setOriginalPreview(null);
-        setSyncPlaying(false);
-        setSyncTime(0);
-        setSyncDuration(Math.min(20, info.durationSecs || 20));
-
-        const rec = info.presets.find((p) => p.recommended) ?? info.presets[0];
-        if (rec) {
-          setSelectedPresetId(rec.id);
-          setUseCustom(false);
-          setCustomMb(rec.targetSizeMb);
-        } else {
-          setUseCustom(true);
-          setCustomMb(Math.max(10, Math.round(info.sizeBytes / (1024 * 1024) / 4)));
-        }
-
-        setPreviewTab("quick");
-        void startBatchPreviews(info, "auto", false);
       } catch (err) {
-        setErrorMsg(String(err));
+        const msg = String(err);
+        if (!msg.includes("CANCELLED")) {
+          setErrorMsg(msg);
+        }
       } finally {
-        setInspecting(false);
+        setEncodingPreviewId((curr) => (curr === presetId ? null : curr));
       }
     },
-    [startBatchPreviews],
+    [ensureOriginalPreview],
   );
+
+  const loadVideoPath = useCallback(async (path: string) => {
+    setErrorMsg(null);
+    setInspecting(true);
+    await invoke("cancel_previews").catch(() => {});
+    originalPromiseRef.current = null;
+
+    try {
+      const info = await invoke<VideoInfo>("inspect_video", { path });
+      const newBatchId = createId("prev");
+      activeBatchIdRef.current = newBatchId;
+
+      setVideoInfo(info);
+      setPreviewsById({});
+      setOriginalPreview(null);
+      setEncodingPreviewId(null);
+      setEncodingOriginal(false);
+      setVariants([]);
+      setActiveVariantId(null);
+      setMaxHeight("auto");
+      setActiveSide("compressed");
+      setActivePlaying(false);
+      setPlayTime(0);
+      setPlayDuration(Math.min(20, info.durationSecs || 20));
+
+      const rec = info.presets.find((p) => p.recommended) ?? info.presets[0];
+      if (rec) {
+        setSelectedPresetId(rec.id);
+        setUseCustom(false);
+        setCustomMb(rec.targetSizeMb);
+      } else {
+        setUseCustom(true);
+        setCustomMb(Math.max(10, Math.round(info.sizeBytes / (1024 * 1024) / 4)));
+      }
+
+      setPreviewTab("quick");
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setInspecting(false);
+    }
+  }, []);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -301,39 +323,36 @@ export function App() {
     }
   };
 
+  const handleSelectPreset = (preset: SizePreset) => {
+    if (!videoInfo || activeJobId) return;
+    setUseCustom(false);
+    setSelectedPresetId(preset.id);
+    setPreviewTab("quick");
+
+    if (!previewsById[preset.id]) {
+      void requestTargetPreview(videoInfo, preset.id, preset.targetSizeMb, maxHeight);
+    }
+  };
+
   const handleMaxHeightChange = (nextHeight: string) => {
     setMaxHeight(nextHeight);
-    if (videoInfo && !activeJobId) {
-      void startBatchPreviews(videoInfo, nextHeight, false);
+    // Clear cached compressed previews since resolution cap changed; keep originalPreview!
+    setPreviewsById({});
+    setEncodingPreviewId(null);
+    if (videoInfo && !activeJobId && !useCustom && selectedPresetId) {
+      const targetPreset = videoInfo.presets.find((p) => p.id === selectedPresetId);
+      if (targetPreset && previewsById[selectedPresetId]) {
+        void requestTargetPreview(videoInfo, targetPreset.id, targetPreset.targetSizeMb, nextHeight);
+      }
     }
   };
 
   const handlePreviewCustomSize = async () => {
-    if (!videoInfo || generatingCustomPreview || activeJobId) return;
+    if (!videoInfo || activeJobId) return;
     setUseCustom(true);
-    setGeneratingCustomPreview(true);
-    setErrorMsg(null);
+    setPreviewTab("quick");
     const targetMb = Math.max(1, Math.round(customMb || 1));
-    const batchId = activeBatchIdRef.current || createId("prev");
-    activeBatchIdRef.current = batchId;
-
-    try {
-      const clip = await invoke<PreviewClipResult>("generate_single_preview", {
-        batchId,
-        videoInfo,
-        target: {
-          presetId: "custom",
-          targetSizeMb: targetMb,
-          maxHeight: parseMaxHeightOption(maxHeight),
-        },
-      });
-      setPreviewsById((prev) => ({ ...prev, custom: clip }));
-      setPreviewTab("quick");
-    } catch (err) {
-      setErrorMsg(String(err));
-    } finally {
-      setGeneratingCustomPreview(false);
-    }
+    await requestTargetPreview(videoInfo, `custom_${targetMb}mb`, targetMb, maxHeight);
   };
 
   const selectedPreset = useMemo(() => {
@@ -348,143 +367,158 @@ export function App() {
     return selectedPreset?.targetSizeMb ?? 100;
   }, [useCustom, customMb, selectedPreset]);
 
+  const activePreviewKey = useMemo(() => {
+    if (useCustom) {
+      return `custom_${Math.max(1, Math.round(customMb || 1))}mb`;
+    }
+    return selectedPresetId;
+  }, [useCustom, customMb, selectedPresetId]);
+
   const activeQuickPreview = useMemo(() => {
-    const key = useCustom ? "custom" : selectedPresetId;
-    return previewsById[key] ?? null;
-  }, [previewsById, useCustom, selectedPresetId]);
+    return previewsById[activePreviewKey] ?? null;
+  }, [previewsById, activePreviewKey]);
 
   const activeVariant = useMemo(() => {
     if (!variants.length) return null;
     return variants.find((v) => v.jobId === activeVariantId) ?? variants[variants.length - 1];
   }, [variants, activeVariantId]);
 
-  // Synchronized side-by-side playback controls
-  const quickCompressedSrc = useMemo(() => {
-    return activeQuickPreview?.mediaUrl ?? "";
-  }, [activeQuickPreview]);
+  const quickCompressedSrc = activeQuickPreview?.mediaUrl ?? "";
+  const quickOriginalSrc = originalPreview?.mediaUrl ?? "";
 
-  const quickOriginalSrc = useMemo(() => {
-    return originalPreview?.mediaUrl ?? "";
-  }, [originalPreview]);
-
-  // Keep audio muted appropriately to prevent echo
   useEffect(() => {
     if (compressedVideoRef.current) {
-      compressedVideoRef.current.muted = audioSource !== "compressed";
+      compressedVideoRef.current.muted = muted;
     }
     if (originalVideoRef.current) {
-      originalVideoRef.current.muted = audioSource !== "original";
+      originalVideoRef.current.muted = muted;
     }
-  }, [audioSource, quickCompressedSrc, quickOriginalSrc, previewTab]);
+  }, [muted, quickCompressedSrc, quickOriginalSrc, previewTab]);
 
-  // When switching between target sizes in side-by-side mode, re-align left video with right video
-  const handleCompressedLoadedData = () => {
+  // Ensure original clip is generated if user switches directly to "Originale"
+  const switchPlaybackSide = async (
+    nextSide: "compressed" | "original",
+    shouldPlay?: boolean,
+  ) => {
+    if (nextSide === "original" && videoInfo && !originalPreview && !encodingOriginal) {
+      const batchId = activeBatchIdRef.current || createId("prev");
+      activeBatchIdRef.current = batchId;
+      void ensureOriginalPreview(videoInfo, batchId);
+    }
+
     const comp = compressedVideoRef.current;
     const orig = originalVideoRef.current;
-    if (!comp) return;
-    comp.muted = audioSource !== "compressed";
-    if (orig && Number.isFinite(orig.currentTime)) {
-      comp.currentTime = orig.currentTime;
-      if (!orig.paused) {
-        comp.play().catch(() => {});
+    const prevEl = activeSide === "compressed" ? comp : orig;
+    const nextEl = nextSide === "compressed" ? comp : orig;
+    const resumeTime = prevEl ? prevEl.currentTime : playTime;
+    const wantPlay = shouldPlay !== undefined ? shouldPlay : activePlaying;
+
+    // Strictly pause the other video first so both never play simultaneously
+    prevEl?.pause();
+    setActiveSide(nextSide);
+
+    if (nextEl) {
+      if (Number.isFinite(resumeTime)) {
+        nextEl.currentTime = Math.min(resumeTime, nextEl.duration || resumeTime);
       }
-    }
-  };
-
-  const toggleSyncPlay = async () => {
-    const comp = compressedVideoRef.current;
-    const orig = originalVideoRef.current;
-    if (!comp && !orig) return;
-
-    syncLockRef.current = true;
-    try {
-      if (syncPlaying) {
-        comp?.pause();
-        orig?.pause();
-        setSyncPlaying(false);
+      if (wantPlay) {
+        try {
+          await nextEl.play();
+          setActivePlaying(true);
+        } catch {
+          setActivePlaying(false);
+        }
       } else {
-        const targetTime =
-          (comp?.ended || orig?.ended) ? 0 : (orig?.currentTime ?? comp?.currentTime ?? 0);
-        if (comp) comp.currentTime = targetTime;
-        if (orig) orig.currentTime = targetTime;
-        await Promise.allSettled([comp?.play(), orig?.play()]);
-        setSyncPlaying(true);
+        setActivePlaying(false);
       }
-    } finally {
-      setTimeout(() => {
-        syncLockRef.current = false;
-      }, 100);
+    } else {
+      setActivePlaying(false);
     }
   };
 
-  const handleSyncRestart = async () => {
-    const comp = compressedVideoRef.current;
-    const orig = originalVideoRef.current;
-    syncLockRef.current = true;
-    try {
-      if (comp) comp.currentTime = 0;
-      if (orig) orig.currentTime = 0;
-      setSyncTime(0);
-      if (syncPlaying) {
-        await Promise.allSettled([comp?.play(), orig?.play()]);
+  const toggleActivePlay = async () => {
+    const activeEl =
+      activeSide === "compressed" ? compressedVideoRef.current : originalVideoRef.current;
+    const otherEl =
+      activeSide === "compressed" ? originalVideoRef.current : compressedVideoRef.current;
+    if (!activeEl) return;
+
+    otherEl?.pause();
+
+    if (activePlaying) {
+      activeEl.pause();
+      setActivePlaying(false);
+    } else {
+      if (activeEl.ended) {
+        activeEl.currentTime = 0;
       }
-    } finally {
-      setTimeout(() => {
-        syncLockRef.current = false;
-      }, 100);
+      try {
+        await activeEl.play();
+        setActivePlaying(true);
+      } catch {
+        setActivePlaying(false);
+      }
     }
   };
 
-  const handleSyncSeek = (nextTime: number) => {
-    const comp = compressedVideoRef.current;
-    const orig = originalVideoRef.current;
-    syncLockRef.current = true;
-    setSyncTime(nextTime);
-    if (comp) comp.currentTime = nextTime;
-    if (orig) orig.currentTime = nextTime;
-    setTimeout(() => {
-      syncLockRef.current = false;
-    }, 80);
-  };
-
-  const handleLeadTimeUpdate = (source: "compressed" | "original") => {
-    const lead = source === "compressed" ? compressedVideoRef.current : originalVideoRef.current;
-    const follow = source === "compressed" ? originalVideoRef.current : compressedVideoRef.current;
-    if (!lead) return;
-
-    setSyncTime(lead.currentTime);
-    if (Number.isFinite(lead.duration) && lead.duration > 0) {
-      setSyncDuration(lead.duration);
+  const handleRestartActive = async () => {
+    const activeEl =
+      activeSide === "compressed" ? compressedVideoRef.current : originalVideoRef.current;
+    const otherEl =
+      activeSide === "compressed" ? originalVideoRef.current : compressedVideoRef.current;
+    otherEl?.pause();
+    if (activeEl) {
+      activeEl.currentTime = 0;
     }
-
-    if (!syncLockRef.current && follow && Math.abs(follow.currentTime - lead.currentTime) > 0.18) {
-      follow.currentTime = lead.currentTime;
+    if (otherEl) {
+      otherEl.currentTime = 0;
+    }
+    setPlayTime(0);
+    if (activePlaying && activeEl) {
+      await activeEl.play().catch(() => {});
     }
   };
 
-  const handleChildPlayPause = (source: "compressed" | "original", playing: boolean) => {
-    if (syncLockRef.current) return;
-    const other = source === "compressed" ? originalVideoRef.current : compressedVideoRef.current;
-    const lead = source === "compressed" ? compressedVideoRef.current : originalVideoRef.current;
-    syncLockRef.current = true;
-    setSyncPlaying(playing);
-    if (other && lead) {
-      if (Math.abs(other.currentTime - lead.currentTime) > 0.15) {
-        other.currentTime = lead.currentTime;
-      }
-      if (playing) {
-        other.play().catch(() => {});
-      } else {
-        other.pause();
-      }
+  const handleSeekActive = (nextTime: number) => {
+    setPlayTime(nextTime);
+    if (compressedVideoRef.current) {
+      compressedVideoRef.current.currentTime = nextTime;
     }
-    setTimeout(() => {
-      syncLockRef.current = false;
-    }, 100);
+    if (originalVideoRef.current) {
+      originalVideoRef.current.currentTime = nextTime;
+    }
+  };
+
+  const handleVideoNativePlay = (side: "compressed" | "original") => {
+    const otherEl = side === "compressed" ? originalVideoRef.current : compressedVideoRef.current;
+    otherEl?.pause();
+    setActiveSide(side);
+    setActivePlaying(true);
+  };
+
+  const handleVideoNativePause = (side: "compressed" | "original") => {
+    if (activeSide === side) {
+      setActivePlaying(false);
+    }
+  };
+
+  const handleVideoTimeUpdate = (side: "compressed" | "original") => {
+    if (activeSide !== side) return;
+    const el = side === "compressed" ? compressedVideoRef.current : originalVideoRef.current;
+    if (!el) return;
+    setPlayTime(el.currentTime);
+    if (Number.isFinite(el.duration) && el.duration > 0) {
+      setPlayDuration(el.duration);
+    }
   };
 
   const handleCompress = async () => {
     if (!videoInfo || activeJobId) return;
+    // Pause any preview video before full compression
+    compressedVideoRef.current?.pause();
+    originalVideoRef.current?.pause();
+    setActivePlaying(false);
+
     setErrorMsg(null);
     const jobId = createId("job");
     setActiveJobId(jobId);
@@ -607,6 +641,9 @@ export function App() {
     return videoInfo?.thumbnailDataUrl ?? undefined;
   }, [previewTab, activeVariant, videoInfo]);
 
+  const canPlayActiveSide =
+    activeSide === "compressed" ? Boolean(quickCompressedSrc) : Boolean(quickOriginalSrc);
+
   return (
     <div className="app-shell">
       <header className="app-header">
@@ -720,7 +757,7 @@ export function App() {
           </div>
         ) : (
           <div className="workspace-grid">
-            {/* Left panel: source info + size proposals with 20s preview status + options */}
+            {/* Left panel: source info + on-demand 20s size proposals + options */}
             <section className="panel left-panel">
               <div className="source-card">
                 {videoInfo.thumbnailDataUrl ? (
@@ -771,16 +808,13 @@ export function App() {
                 {videoInfo.presets.map((preset) => {
                   const isSelected = !useCustom && selectedPresetId === preset.id;
                   const readyPreview = previewsById[preset.id];
+                  const isEncodingThis = encodingPreviewId === preset.id;
                   return (
                     <button
                       key={preset.id}
                       type="button"
                       className={`preset-card ${isSelected ? "selected" : ""}`}
-                      onClick={() => {
-                        setUseCustom(false);
-                        setSelectedPresetId(preset.id);
-                        setPreviewTab("quick");
-                      }}
+                      onClick={() => handleSelectPreset(preset)}
                       disabled={Boolean(activeJobId)}
                     >
                       <div className="preset-main">
@@ -812,12 +846,17 @@ export function App() {
                             <Eye size={11} />
                             <span>{t.previewReady10s}</span>
                           </span>
-                        ) : generatingPreviews ? (
+                        ) : isEncodingThis ? (
                           <span className="preview-state-pill">
                             <Loader2 size={11} className="spin" />
                             <span>{t.previewGenerating}</span>
                           </span>
-                        ) : null}
+                        ) : (
+                          <span className="preview-state-pill">
+                            <Eye size={11} />
+                            <span>{t.previewClickHint}</span>
+                          </span>
+                        )}
                       </div>
                     </button>
                   );
@@ -850,13 +889,17 @@ export function App() {
                     <button
                       type="button"
                       className="btn-mini"
-                      disabled={Boolean(activeJobId) || generatingCustomPreview}
+                      disabled={
+                        Boolean(activeJobId) ||
+                        encodingPreviewId === `custom_${Math.max(1, Math.round(customMb || 1))}mb`
+                      }
                       onClick={(e) => {
                         e.stopPropagation();
                         void handlePreviewCustomSize();
                       }}
                     >
-                      {generatingCustomPreview ? (
+                      {encodingPreviewId ===
+                      `custom_${Math.max(1, Math.round(customMb || 1))}mb` ? (
                         <Loader2 size={12} className="spin" />
                       ) : (
                         <Eye size={12} />
@@ -955,7 +998,7 @@ export function App() {
               )}
             </section>
 
-            {/* Right panel: side-by-side real-time 20s comparison (left: compressed, right: original) */}
+            {/* Right panel: side-by-side alternating A/B 20s comparison (left: compressed, right: original) */}
             <section className="panel right-panel">
               <div className="preview-header">
                 <div className="section-header">
@@ -972,7 +1015,12 @@ export function App() {
                   <button
                     type="button"
                     className={`tab-btn ${previewTab === "full" ? "active" : ""}`}
-                    onClick={() => setPreviewTab("full")}
+                    onClick={() => {
+                      compressedVideoRef.current?.pause();
+                      originalVideoRef.current?.pause();
+                      setActivePlaying(false);
+                      setPreviewTab("full");
+                    }}
                     disabled={!activeVariant}
                   >
                     {t.previewFullTab}
@@ -980,7 +1028,12 @@ export function App() {
                   <button
                     type="button"
                     className={`tab-btn ${previewTab === "original" ? "active" : ""}`}
-                    onClick={() => setPreviewTab("original")}
+                    onClick={() => {
+                      compressedVideoRef.current?.pause();
+                      originalVideoRef.current?.pause();
+                      setActivePlaying(false);
+                      setPreviewTab("original");
+                    }}
                   >
                     {t.previewOriginalTab}
                   </button>
@@ -1097,21 +1150,61 @@ export function App() {
               {previewTab === "quick" ? (
                 <>
                   <div className="sync-transport-bar">
+                    <div className="ab-toggle-group" role="group" aria-label={t.playSourceLabel}>
+                      <button
+                        type="button"
+                        className={`ab-btn ${activeSide === "compressed" ? "active-compressed" : ""}`}
+                        onClick={() => void switchPlaybackSide("compressed")}
+                      >
+                        {t.audioCompressed}
+                      </button>
+                      <button
+                        type="button"
+                        className={`ab-btn ${activeSide === "original" ? "active-original" : ""}`}
+                        onClick={() => void switchPlaybackSide("original")}
+                      >
+                        {t.audioOriginal}
+                      </button>
+                    </div>
+
                     <button
                       type="button"
                       className="btn-primary"
-                      onClick={toggleSyncPlay}
-                      disabled={!quickCompressedSrc && !quickOriginalSrc}
+                      onClick={() => void toggleActivePlay()}
+                      disabled={!canPlayActiveSide}
                       style={{ padding: "7px 12px", fontSize: "12.5px" }}
                     >
-                      {syncPlaying ? <Pause size={14} /> : <Play size={14} />}
-                      <span>{syncPlaying ? t.syncPause : t.syncPlay}</span>
+                      {activePlaying ? <Pause size={14} /> : <Play size={14} />}
+                      <span>
+                        {activePlaying
+                          ? t.syncPause
+                          : `${t.syncPlay} (${
+                              activeSide === "compressed" ? t.audioCompressed : t.audioOriginal
+                            })`}
+                      </span>
                     </button>
+
                     <button
                       type="button"
                       className="btn-secondary"
-                      onClick={handleSyncRestart}
+                      onClick={() =>
+                        void switchPlaybackSide(
+                          activeSide === "compressed" ? "original" : "compressed",
+                          true,
+                        )
+                      }
                       disabled={!quickCompressedSrc && !quickOriginalSrc}
+                      style={{ padding: "6px 10px", fontSize: "12px" }}
+                    >
+                      <ArrowLeftRight size={13} />
+                      <span>{t.switchABLabel}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => void handleRestartActive()}
+                      disabled={!canPlayActiveSide}
                       style={{ padding: "6px 10px", fontSize: "12px" }}
                     >
                       <RotateCcw size={13} />
@@ -1123,44 +1216,47 @@ export function App() {
                         type="range"
                         className="sync-seek"
                         min={0}
-                        max={Math.max(1, syncDuration)}
+                        max={Math.max(1, playDuration)}
                         step={0.1}
-                        value={Math.min(syncTime, Math.max(1, syncDuration))}
-                        onChange={(e) => handleSyncSeek(Number(e.target.value))}
+                        value={Math.min(playTime, Math.max(1, playDuration))}
+                        onChange={(e) => handleSeekActive(Number(e.target.value))}
                         disabled={!quickCompressedSrc && !quickOriginalSrc}
                       />
                       <span className="sync-time">
-                        {formatDuration(syncTime)} / {formatDuration(syncDuration)}
+                        {formatDuration(playTime)} / {formatDuration(playDuration)}
                       </span>
                     </div>
 
-                    <div className="audio-switch">
-                      <Volume2 size={14} />
-                      <span>{t.audioSourceLabel}:</span>
-                      <select
-                        value={audioSource}
-                        onChange={(e) =>
-                          setAudioSource(e.target.value as "compressed" | "original" | "muted")
-                        }
-                      >
-                        <option value="compressed">{t.audioCompressed}</option>
-                        <option value="original">{t.audioOriginal}</option>
-                        <option value="muted">{t.audioMuted}</option>
-                      </select>
-                    </div>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => setMuted((m) => !m)}
+                      title={t.audioSourceLabel}
+                    >
+                      {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
+                    </button>
                   </div>
 
                   <div className="side-by-side-grid">
                     {/* LEFT: Compressed 20s preview */}
-                    <div className="compare-pane compressed-pane">
+                    <div
+                      className={`compare-pane ${
+                        activeSide === "compressed" ? "active-compressed" : ""
+                      }`}
+                    >
                       <div className="compare-pane-header">
                         <span className="compare-badge compressed">
                           {t.sideBySideCompressedLabel}
+                          {activeSide === "compressed" && activePlaying && (
+                            <span className="active-pill compressed">{t.activePlaybackTag}</span>
+                          )}
                         </span>
                         <span className="compare-pane-meta">
                           {activeQuickPreview
                             ? `~${formatBytes(activeQuickPreview.estimatedTotalBytes)} (-${activeQuickPreview.estimatedReductionPct}%) • ${activeQuickPreview.width}×${activeQuickPreview.height}`
-                            : t.previewGenerating}
+                            : encodingPreviewId
+                              ? t.previewGenerating
+                              : t.previewClickHint}
                         </span>
                       </div>
                       <div className="compare-video-box">
@@ -1170,28 +1266,45 @@ export function App() {
                             key={quickCompressedSrc}
                             controls
                             playsInline
-                            preload="auto"
+                            preload="metadata"
                             src={quickCompressedSrc}
                             poster={videoInfo.thumbnailDataUrl ?? undefined}
-                            onLoadedData={handleCompressedLoadedData}
-                            onTimeUpdate={() => handleLeadTimeUpdate("compressed")}
-                            onPlay={() => handleChildPlayPause("compressed", true)}
-                            onPause={() => handleChildPlayPause("compressed", false)}
-                            onEnded={() => setSyncPlaying(false)}
+                            onTimeUpdate={() => handleVideoTimeUpdate("compressed")}
+                            onPlay={() => handleVideoNativePlay("compressed")}
+                            onPause={() => handleVideoNativePause("compressed")}
+                            onEnded={() => setActivePlaying(false)}
                           />
                         ) : (
                           <div className="compare-loading">
-                            <Loader2 size={24} className="spin" />
-                            <span>{t.preparingClip}</span>
+                            {encodingPreviewId ? (
+                              <>
+                                <Loader2 size={24} className="spin" />
+                                <span>{t.previewGenerating}</span>
+                              </>
+                            ) : (
+                              <>
+                                <Eye size={24} />
+                                <span>{t.previewClickHint}</span>
+                              </>
+                            )}
                           </div>
                         )}
                       </div>
                     </div>
 
                     {/* RIGHT: Original 20s clip */}
-                    <div className="compare-pane">
+                    <div
+                      className={`compare-pane ${
+                        activeSide === "original" ? "active-original" : ""
+                      }`}
+                    >
                       <div className="compare-pane-header">
-                        <span className="compare-badge original">{t.sideBySideOriginalLabel}</span>
+                        <span className="compare-badge original">
+                          {t.sideBySideOriginalLabel}
+                          {activeSide === "original" && activePlaying && (
+                            <span className="active-pill">{t.activePlaybackTag}</span>
+                          )}
+                        </span>
                         <span className="compare-pane-meta">
                           {formatBytes(videoInfo.sizeBytes)} • {videoInfo.width}×{videoInfo.height} •{" "}
                           {formatBitrate(videoInfo.bitrateBps)}
@@ -1204,18 +1317,27 @@ export function App() {
                             key={quickOriginalSrc}
                             controls
                             playsInline
-                            preload="auto"
+                            preload="metadata"
                             src={quickOriginalSrc}
                             poster={videoInfo.thumbnailDataUrl ?? undefined}
-                            onTimeUpdate={() => handleLeadTimeUpdate("original")}
-                            onPlay={() => handleChildPlayPause("original", true)}
-                            onPause={() => handleChildPlayPause("original", false)}
-                            onEnded={() => setSyncPlaying(false)}
+                            onTimeUpdate={() => handleVideoTimeUpdate("original")}
+                            onPlay={() => handleVideoNativePlay("original")}
+                            onPause={() => handleVideoNativePause("original")}
+                            onEnded={() => setActivePlaying(false)}
                           />
                         ) : (
                           <div className="compare-loading">
-                            <Loader2 size={24} className="spin" />
-                            <span>{t.preparingClip}</span>
+                            {encodingOriginal ? (
+                              <>
+                                <Loader2 size={24} className="spin" />
+                                <span>{t.preparingClip}</span>
+                              </>
+                            ) : (
+                              <>
+                                <Film size={24} />
+                                <span>{t.previewClickHint}</span>
+                              </>
+                            )}
                           </div>
                         )}
                       </div>

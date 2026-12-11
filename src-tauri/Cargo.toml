@@ -1,6 +1,6 @@
 [package]
 name = "shrink-video"
-version = "0.3.1"
+version = "0.3.2"
 description = "Cross-platform video compressor for POD and web sharing"
 authors = ["Philippe BAQUÉ <philippe@baque.fr>"]
 edition = "2021"
