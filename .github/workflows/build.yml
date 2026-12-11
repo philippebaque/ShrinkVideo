@@ -1,0 +1,127 @@
+name: Cross-Platform Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore:
+      - "*.md"
+  pull_request:
+    paths-ignore:
+      - "*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            os_name: macos
+            args: "--target universal-apple-darwin"
+          - platform: ubuntu-22.04
+            os_name: linux
+            args: ""
+          - platform: windows-latest
+            os_name: windows
+            args: ""
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri"
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xz-utils
+
+      - name: Bundle static FFmpeg for Linux
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          mkdir -p src-tauri/bin /tmp/ffmpeg-dl
+          curl -fsSL "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz" -o /tmp/ffmpeg-dl/ffmpeg.tar.xz
+          tar -xf /tmp/ffmpeg-dl/ffmpeg.tar.xz -C /tmp/ffmpeg-dl
+          cp /tmp/ffmpeg-dl/ffmpeg-*/bin/ffmpeg src-tauri/bin/ffmpeg
+          cp /tmp/ffmpeg-dl/ffmpeg-*/bin/ffprobe src-tauri/bin/ffprobe
+          chmod +x src-tauri/bin/ffmpeg src-tauri/bin/ffprobe
+
+      - name: Bundle static FFmpeg for Windows
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "src-tauri/bin", "$env:TEMP\ffmpeg-dl" | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile "$env:TEMP\ffmpeg-dl\ffmpeg.zip"
+          Expand-Archive -Path "$env:TEMP\ffmpeg-dl\ffmpeg.zip" -DestinationPath "$env:TEMP\ffmpeg-dl\extracted" -Force
+          $binDir = Get-ChildItem "$env:TEMP\ffmpeg-dl\extracted" -Directory | Select-Object -First 1
+          Copy-Item "$($binDir.FullName)\bin\ffmpeg.exe" "src-tauri/bin/ffmpeg.exe" -Force
+          Copy-Item "$($binDir.FullName)\bin\ffprobe.exe" "src-tauri/bin/ffprobe.exe" -Force
+
+      - name: Install npm packages
+        run: npm ci
+
+      - name: Build Tauri app
+        uses: tauri-apps/tauri-action@v0
+        with:
+          args: ${{ matrix.args }}
+
+      - name: Package Windows portable ZIP and installers
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "release-assets", "portable-staging/bin" | Out-Null
+          Copy-Item "src-tauri/target/release/shrink-video.exe" "portable-staging/ShrinkVideo.exe" -Force
+          Copy-Item "src-tauri/bin/ffmpeg.exe" "portable-staging/bin/" -Force
+          Copy-Item "src-tauri/bin/ffprobe.exe" "portable-staging/bin/" -Force
+          Compress-Archive -Path "portable-staging/*" -DestinationPath "release-assets/ShrinkVideo-windows-x64-portable.zip" -Force
+          Copy-Item "src-tauri/target/release/bundle/msi/*.msi" "release-assets/" -ErrorAction SilentlyContinue
+          Copy-Item "src-tauri/target/release/bundle/nsis/*.exe" "release-assets/" -ErrorAction SilentlyContinue
+
+      - name: Collect macOS installers
+        if: matrix.platform == 'macos-latest'
+        run: |
+          mkdir -p release-assets
+          cp src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg release-assets/ || true
+          cp src-tauri/target/universal-apple-darwin/release/bundle/macos/*.tar.gz release-assets/ || true
+
+      - name: Collect Linux installers
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          mkdir -p release-assets
+          cp src-tauri/target/release/bundle/deb/*.deb release-assets/ || true
+          cp src-tauri/target/release/bundle/appimage/*.AppImage release-assets/ || true
+          cp src-tauri/target/release/bundle/rpm/*.rpm release-assets/ || true
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShrinkVideo-${{ matrix.os_name }}
+          path: release-assets/*
+
+      - name: Publish to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
