@@ -24,6 +24,9 @@ export interface Translations {
   targetSizesTitle: string;
   targetSizesSubtitle: string;
   recommendedBadge: string;
+  previewGenerating: string;
+  previewReady10s: string;
+  previewCustom10s: string;
   customSizeLabel: string;
   customSizeUnit: string;
   useCustomSize: string;
@@ -46,8 +49,12 @@ export interface Translations {
   etaMetric: string;
   variantsTitle: string;
   previewTitle: string;
-  previewCompressedTab: string;
+  previewQuickTab: string;
+  previewFullTab: string;
   previewOriginalTab: string;
+  previewClipBadge: string;
+  estimatedSizeLabel: string;
+  estimatedReductionLabel: string;
   compressedSizeLabel: string;
   reductionLabel: string;
   ratioLabel: string;
@@ -75,5 +82,16 @@ export interface Translations {
   releaseDateLabel: string;
   closeButton: string;
   footerMeta: string;
+  checkUpdatesButton: string;
+  checkingUpdates: string;
+  upToDateMessage: string;
+  updateAvailableBadge: string;
+  updateAvailableTitle: string;
+  updateAvailableBody: string;
+  updateCurrentLabel: string;
+  updateLatestLabel: string;
+  updateDownloadLinkLabel: string;
+  updateDownloadQuit: string;
+  updateLater: string;
   languageNames: Record<Language, string>;
 }

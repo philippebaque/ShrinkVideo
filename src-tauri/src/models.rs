@@ -46,6 +46,32 @@ pub struct SizePreset {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PreviewPresetTarget {
+    pub preset_id: String,
+    pub target_size_mb: u64,
+    pub max_height: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewClipResult {
+    pub batch_id: String,
+    pub preset_id: String,
+    pub target_size_mb: u64,
+    pub preview_path: String,
+    pub preview_bytes: u64,
+    pub estimated_total_bytes: u64,
+    pub estimated_reduction_pct: f64,
+    pub start_secs: f64,
+    pub clip_duration_secs: f64,
+    pub width: u32,
+    pub height: u32,
+    pub video_bitrate_kbps: u64,
+    pub audio_bitrate_kbps: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CompressionRequest {
     pub job_id: String,
     pub preset_id: String,

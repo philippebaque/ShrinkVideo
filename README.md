@@ -5,15 +5,16 @@ English | [Français](README.fr.md) | [Deutsch](README.de.md) | [Español](READM
 A cross-platform desktop app built with **Rust** and **Tauri** to shrink oversized 4K and bulky videos (2 GB+) down to manageable MP4 files (tens or hundreds of MB), ideal for POD encoding and web sharing.
 
 - **Author:** Philippe BAQUÉ (`philippe@baque.fr`)
-- **Version:** `0.1.0`
+- **Version:** `0.2.0`
 - **Creation date:** `2026-12-11`
 
 ## Features
 
 - Inspects source video metadata (size, resolution, duration, FPS, codecs, bitrate).
 - Suggests several tailored target file sizes (e.g. `25 MB`, `50 MB`, `100 MB`, `250 MB`, `500 MB`) plus custom MB input.
+- Automatically generates fast ~10-second preview clips for all suggested sizes so you can visually compare quality and compression percentage immediately without waiting for full-video encoding.
 - Uses 2-pass H.264 (`yuv420p`) + AAC encoding with `+faststart` for maximum compatibility with POD and web browsers.
-- Built-in preview player with side-by-side variant comparison, exact obtained file size, and compression percentage.
+- Checks GitHub Releases for updates and offers a popup to open the download link and quit the app.
 - Multilingual interface: French, English, German, Spanish, Italian, with an integrated Help & About dialog.
 
 ## Downloads

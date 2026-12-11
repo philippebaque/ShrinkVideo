@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
   CheckCircle2,
   Download,
+  Eye,
   Film,
   FolderOpen,
   Globe,
@@ -16,21 +17,26 @@ import {
   Play,
   RefreshCw,
   Scissors,
+  Sparkles,
   Trash2,
   UploadCloud,
   XCircle,
 } from "lucide-react";
 
 import { HelpModal } from "./components/HelpModal";
+import { UpdateModal } from "./components/UpdateModal";
 import { detectInitialLanguage, translations } from "./i18n";
 import {
   CompressionProgress,
   CompressionResult,
   FfmpegStatus,
   Language,
+  PreviewClipResult,
+  UpdateInfo,
   VideoInfo,
 } from "./types";
 import { formatBitrate, formatBytes, formatDuration, parentDir } from "./utils/format";
+import { APP_VERSION, checkLatestRelease } from "./utils/updater";
 
 const VIDEO_EXTENSIONS = [
   "mp4",
@@ -47,22 +53,34 @@ const VIDEO_EXTENSIONS = [
   "3gp",
 ];
 
-function createJobId(): string {
+function createId(prefix: string): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
+    return `${prefix}_${crypto.randomUUID()}`;
   }
-  return `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function parseMaxHeightOption(value: string): number | null {
+  if (value === "auto") return null;
+  if (value === "original") return 0;
+  return Number(value);
 }
 
 export function App() {
   const [lang, setLang] = useState<Language>(detectInitialLanguage);
   const t = translations[lang];
 
+  const [platform, setPlatform] = useState<string>("macos");
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [inspecting, setInspecting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateInfo | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [upToDateNotice, setUpToDateNotice] = useState(false);
 
   const [videoInfo, setVideoInfo] = useState<VideoInfo | null>(null);
   const [selectedPresetId, setSelectedPresetId] = useState<string>("");
@@ -72,12 +90,17 @@ export function App() {
   const [twoPass, setTwoPass] = useState<boolean>(true);
   const [speedPreset, setSpeedPreset] = useState<string>("medium");
 
+  const activeBatchIdRef = useRef<string>("");
+  const [previewsById, setPreviewsById] = useState<Record<string, PreviewClipResult>>({});
+  const [generatingPreviews, setGeneratingPreviews] = useState(false);
+  const [generatingCustomPreview, setGeneratingCustomPreview] = useState(false);
+
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [progress, setProgress] = useState<CompressionProgress | null>(null);
 
   const [variants, setVariants] = useState<CompressionResult[]>([]);
   const [activeVariantId, setActiveVariantId] = useState<string | null>(null);
-  const [previewTab, setPreviewTab] = useState<"compressed" | "original">("compressed");
+  const [previewTab, setPreviewTab] = useState<"quick" | "full" | "original">("quick");
 
   const refreshFfmpeg = useCallback(async () => {
     try {
@@ -88,46 +111,131 @@ export function App() {
     }
   }, []);
 
-  useEffect(() => {
-    refreshFfmpeg();
-    return () => {
-      invoke("cleanup_temp_workspace").catch(() => {});
-    };
-  }, [refreshFfmpeg]);
-
-  useEffect(() => {
-    const unlistenPromise = listen<CompressionProgress>("compression-progress", (event) => {
-      setProgress(event.payload);
-    });
-    return () => {
-      unlistenPromise.then((unlisten) => unlisten());
-    };
-  }, []);
-
-  const loadVideoPath = useCallback(async (path: string) => {
-    setErrorMsg(null);
-    setInspecting(true);
+  const runUpdateCheck = useCallback(async (detectedPlatform: string, manual: boolean) => {
+    setCheckingUpdates(true);
+    setUpToDateNotice(false);
     try {
-      const info = await invoke<VideoInfo>("inspect_video", { path });
-      setVideoInfo(info);
-      setVariants([]);
-      setActiveVariantId(null);
-      setPreviewTab("original");
-      const rec = info.presets.find((p) => p.recommended) ?? info.presets[0];
-      if (rec) {
-        setSelectedPresetId(rec.id);
-        setUseCustom(false);
-        setCustomMb(rec.targetSizeMb);
-      } else {
-        setUseCustom(true);
-        setCustomMb(Math.max(10, Math.round(info.sizeBytes / (1024 * 1024) / 4)));
+      const update = await checkLatestRelease(detectedPlatform);
+      if (update) {
+        setAvailableUpdate(update);
+        setUpdateModalOpen(true);
+      } else if (manual) {
+        setUpToDateNotice(true);
       }
-    } catch (err) {
-      setErrorMsg(String(err));
+    } catch {
+      // ignore offline/network errors silently during background check
     } finally {
-      setInspecting(false);
+      setCheckingUpdates(false);
     }
   }, []);
+
+  useEffect(() => {
+    refreshFfmpeg();
+    invoke<string>("get_platform")
+      .then((osName) => {
+        setPlatform(osName);
+        runUpdateCheck(osName, false);
+      })
+      .catch(() => {
+        runUpdateCheck("macos", false);
+      });
+
+    return () => {
+      invoke("cancel_previews").catch(() => {});
+      invoke("cleanup_temp_workspace").catch(() => {});
+    };
+  }, [refreshFfmpeg, runUpdateCheck]);
+
+  useEffect(() => {
+    const unlistenProgress = listen<CompressionProgress>("compression-progress", (event) => {
+      setProgress(event.payload);
+    });
+    const unlistenPreview = listen<PreviewClipResult>("preview-ready", (event) => {
+      const clip = event.payload;
+      if (clip.batchId !== activeBatchIdRef.current) return;
+      setPreviewsById((prev) => ({
+        ...prev,
+        [clip.presetId]: clip,
+      }));
+    });
+    const unlistenBatchDone = listen<string>("preview-batch-done", (event) => {
+      if (event.payload === activeBatchIdRef.current) {
+        setGeneratingPreviews(false);
+      }
+    });
+
+    return () => {
+      unlistenProgress.then((fn) => fn());
+      unlistenPreview.then((fn) => fn());
+      unlistenBatchDone.then((fn) => fn());
+    };
+  }, []);
+
+  const startBatchPreviews = useCallback(
+    async (info: VideoInfo, heightOpt: string) => {
+      const batchId = createId("prev");
+      activeBatchIdRef.current = batchId;
+      setPreviewsById({});
+      setGeneratingPreviews(true);
+
+      const cap = parseMaxHeightOption(heightOpt);
+      // Prioritize recommended preset first so the user gets an instant preview in ~1s
+      const orderedPresets = [...info.presets].sort(
+        (a, b) => Number(b.recommended) - Number(a.recommended),
+      );
+      const targets = orderedPresets.map((p) => ({
+        presetId: p.id,
+        targetSizeMb: p.targetSizeMb,
+        maxHeight: cap,
+      }));
+
+      try {
+        await invoke("generate_previews_batch", {
+          batchId,
+          videoInfo: info,
+          targets,
+        });
+      } catch {
+        if (activeBatchIdRef.current === batchId) {
+          setGeneratingPreviews(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const loadVideoPath = useCallback(
+    async (path: string) => {
+      setErrorMsg(null);
+      setInspecting(true);
+      await invoke("cancel_previews").catch(() => {});
+      try {
+        const info = await invoke<VideoInfo>("inspect_video", { path });
+        setVideoInfo(info);
+        setVariants([]);
+        setActiveVariantId(null);
+        setMaxHeight("auto");
+
+        const rec = info.presets.find((p) => p.recommended) ?? info.presets[0];
+        if (rec) {
+          setSelectedPresetId(rec.id);
+          setUseCustom(false);
+          setCustomMb(rec.targetSizeMb);
+        } else {
+          setUseCustom(true);
+          setCustomMb(Math.max(10, Math.round(info.sizeBytes / (1024 * 1024) / 4)));
+        }
+
+        setPreviewTab("quick");
+        void startBatchPreviews(info, "auto");
+      } catch (err) {
+        setErrorMsg(String(err));
+      } finally {
+        setInspecting(false);
+      }
+    },
+    [startBatchPreviews],
+  );
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -141,7 +249,7 @@ export function App() {
           setIsDragging(false);
           const dropped = event.payload.paths?.[0];
           if (dropped) {
-            loadVideoPath(dropped);
+            void loadVideoPath(dropped);
           }
         }
       })
@@ -164,6 +272,41 @@ export function App() {
     }
   };
 
+  const handleMaxHeightChange = (nextHeight: string) => {
+    setMaxHeight(nextHeight);
+    if (videoInfo && !activeJobId) {
+      void startBatchPreviews(videoInfo, nextHeight);
+    }
+  };
+
+  const handlePreviewCustomSize = async () => {
+    if (!videoInfo || generatingCustomPreview || activeJobId) return;
+    setUseCustom(true);
+    setGeneratingCustomPreview(true);
+    setErrorMsg(null);
+    const targetMb = Math.max(1, Math.round(customMb || 1));
+    const batchId = activeBatchIdRef.current || createId("prev");
+    activeBatchIdRef.current = batchId;
+
+    try {
+      const clip = await invoke<PreviewClipResult>("generate_single_preview", {
+        batchId,
+        videoInfo,
+        target: {
+          presetId: "custom",
+          targetSizeMb: targetMb,
+          maxHeight: parseMaxHeightOption(maxHeight),
+        },
+      });
+      setPreviewsById((prev) => ({ ...prev, custom: clip }));
+      setPreviewTab("quick");
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setGeneratingCustomPreview(false);
+    }
+  };
+
   const selectedPreset = useMemo(() => {
     if (!videoInfo) return null;
     return videoInfo.presets.find((p) => p.id === selectedPresetId) ?? null;
@@ -176,6 +319,11 @@ export function App() {
     return selectedPreset?.targetSizeMb ?? 100;
   }, [useCustom, customMb, selectedPreset]);
 
+  const activeQuickPreview = useMemo(() => {
+    const key = useCustom ? "custom" : selectedPresetId;
+    return previewsById[key] ?? null;
+  }, [previewsById, useCustom, selectedPresetId]);
+
   const activeVariant = useMemo(() => {
     if (!variants.length) return null;
     return variants.find((v) => v.jobId === activeVariantId) ?? variants[variants.length - 1];
@@ -184,7 +332,7 @@ export function App() {
   const handleCompress = async () => {
     if (!videoInfo || activeJobId) return;
     setErrorMsg(null);
-    const jobId = createJobId();
+    const jobId = createId("job");
     setActiveJobId(jobId);
     setProgress({
       jobId,
@@ -198,13 +346,6 @@ export function App() {
       etaSecs: null,
     });
 
-    const parsedMaxHeight =
-      maxHeight === "auto"
-        ? null
-        : maxHeight === "original"
-          ? 0
-          : Number(maxHeight);
-
     try {
       const result = await invoke<CompressionResult>("compress_video_job", {
         request: {
@@ -212,14 +353,14 @@ export function App() {
           presetId: useCustom ? `custom_${effectiveTargetMb}mb` : (selectedPreset?.id ?? "custom"),
           inputPath: videoInfo.path,
           targetSizeMb: effectiveTargetMb,
-          maxHeight: parsedMaxHeight,
+          maxHeight: parseMaxHeightOption(maxHeight),
           twoPass,
           speedPreset,
         },
       });
       setVariants((prev) => [...prev, result]);
       setActiveVariantId(result.jobId);
-      setPreviewTab("compressed");
+      setPreviewTab("full");
     } catch (err) {
       const msg = String(err);
       if (msg.includes("CANCELLED")) {
@@ -273,24 +414,43 @@ export function App() {
       const next = prev.filter((v) => v.jobId !== variant.jobId);
       if (activeVariantId === variant.jobId) {
         setActiveVariantId(next.length ? next[next.length - 1].jobId : null);
-        if (!next.length) setPreviewTab("original");
+        if (!next.length) setPreviewTab("quick");
       }
       return next;
     });
   };
 
+  const handleDownloadAndQuit = async () => {
+    if (!availableUpdate) return;
+    try {
+      await openUrl(availableUpdate.downloadUrl);
+    } finally {
+      setTimeout(() => {
+        invoke("quit_app").catch(() => {});
+      }, 250);
+    }
+  };
+
+  const handleOpenReleasePage = async () => {
+    if (!availableUpdate) return;
+    await openUrl(availableUpdate.downloadUrl);
+  };
+
   const previewVideoSrc = useMemo(() => {
-    if (previewTab === "compressed" && activeVariant) {
+    if (previewTab === "full" && activeVariant) {
       return convertFileSrc(activeVariant.outputPath);
+    }
+    if (previewTab === "quick" && activeQuickPreview) {
+      return convertFileSrc(activeQuickPreview.previewPath);
     }
     if (videoInfo) {
       return convertFileSrc(videoInfo.path);
     }
     return "";
-  }, [previewTab, activeVariant, videoInfo]);
+  }, [previewTab, activeVariant, activeQuickPreview, videoInfo]);
 
   const previewPoster = useMemo(() => {
-    if (previewTab === "compressed" && activeVariant?.thumbnailDataUrl) {
+    if (previewTab === "full" && activeVariant?.thumbnailDataUrl) {
       return activeVariant.thumbnailDataUrl;
     }
     return videoInfo?.thumbnailDataUrl ?? undefined;
@@ -306,13 +466,26 @@ export function App() {
           <div className="brand-text">
             <h1>
               {t.appName}
-              <span className="version-pill">v0.1.0</span>
+              <span className="version-pill">v{APP_VERSION}</span>
             </h1>
             <p>{t.tagline}</p>
           </div>
         </div>
 
         <div className="header-actions">
+          {availableUpdate && (
+            <button
+              type="button"
+              className="update-badge-btn"
+              onClick={() => setUpdateModalOpen(true)}
+            >
+              <Sparkles size={13} />
+              <span>
+                {t.updateAvailableBadge} (v{availableUpdate.latestVersion})
+              </span>
+            </button>
+          )}
+
           {ffmpegStatus && (
             <span className={`status-pill ${ffmpegStatus.available ? "ok" : "warn"}`}>
               {ffmpegStatus.available ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
@@ -396,7 +569,7 @@ export function App() {
           </div>
         ) : (
           <div className="workspace-grid">
-            {/* Left panel: source info + size proposals + options */}
+            {/* Left panel: source info + size proposals with 10s preview status + options */}
             <section className="panel left-panel">
               <div className="source-card">
                 {videoInfo.thumbnailDataUrl ? (
@@ -446,6 +619,7 @@ export function App() {
               <div className="preset-list">
                 {videoInfo.presets.map((preset) => {
                   const isSelected = !useCustom && selectedPresetId === preset.id;
+                  const readyPreview = previewsById[preset.id];
                   return (
                     <button
                       key={preset.id}
@@ -454,6 +628,7 @@ export function App() {
                       onClick={() => {
                         setUseCustom(false);
                         setSelectedPresetId(preset.id);
+                        setPreviewTab("quick");
                       }}
                       disabled={Boolean(activeJobId)}
                     >
@@ -467,11 +642,32 @@ export function App() {
                           )}
                         </div>
                         <span className="preset-sub">
-                          {preset.outputWidth}×{preset.outputHeight} • {preset.videoBitrateKbps} kbps
+                          {readyPreview
+                            ? `${readyPreview.width}×${readyPreview.height} • ${readyPreview.videoBitrateKbps} kbps`
+                            : `${preset.outputWidth}×${preset.outputHeight} • ${preset.videoBitrateKbps} kbps`}
                           {preset.audioBitrateKbps > 0 ? ` + ${preset.audioBitrateKbps}k AAC` : ""}
                         </span>
                       </div>
-                      <span className="preset-reduction">-{preset.estimatedReductionPct}%</span>
+                      <div className="preset-right-col">
+                        <span className="preset-reduction">
+                          -
+                          {readyPreview
+                            ? readyPreview.estimatedReductionPct
+                            : preset.estimatedReductionPct}
+                          %
+                        </span>
+                        {readyPreview ? (
+                          <span className="preview-state-pill ready">
+                            <Eye size={11} />
+                            <span>{t.previewReady10s}</span>
+                          </span>
+                        ) : generatingPreviews ? (
+                          <span className="preview-state-pill">
+                            <Loader2 size={11} className="spin" />
+                            <span>{t.previewGenerating}</span>
+                          </span>
+                        ) : null}
+                      </div>
                     </button>
                   );
                 })}
@@ -500,6 +696,22 @@ export function App() {
                     <span style={{ fontSize: "13px", color: "var(--text-muted)" }}>
                       {t.customSizeUnit}
                     </span>
+                    <button
+                      type="button"
+                      className="btn-mini"
+                      disabled={Boolean(activeJobId) || generatingCustomPreview}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handlePreviewCustomSize();
+                      }}
+                    >
+                      {generatingCustomPreview ? (
+                        <Loader2 size={12} className="spin" />
+                      ) : (
+                        <Eye size={12} />
+                      )}
+                      <span>{t.previewCustom10s}</span>
+                    </button>
                   </div>
                 </div>
               </div>
@@ -509,7 +721,7 @@ export function App() {
                   <span>{t.resolutionCapLabel}</span>
                   <select
                     value={maxHeight}
-                    onChange={(e) => setMaxHeight(e.target.value)}
+                    onChange={(e) => handleMaxHeightChange(e.target.value)}
                     disabled={Boolean(activeJobId)}
                   >
                     <option value="auto">{t.resAuto}</option>
@@ -592,7 +804,7 @@ export function App() {
               )}
             </section>
 
-            {/* Right panel: preview & results */}
+            {/* Right panel: instant 10s preview & full compressed exports */}
             <section className="panel right-panel">
               <div className="preview-header">
                 <div className="section-header">
@@ -601,11 +813,18 @@ export function App() {
                 <div className="tab-group">
                   <button
                     type="button"
-                    className={`tab-btn ${previewTab === "compressed" ? "active" : ""}`}
-                    onClick={() => setPreviewTab("compressed")}
+                    className={`tab-btn ${previewTab === "quick" ? "active" : ""}`}
+                    onClick={() => setPreviewTab("quick")}
+                  >
+                    {t.previewQuickTab}
+                  </button>
+                  <button
+                    type="button"
+                    className={`tab-btn ${previewTab === "full" ? "active" : ""}`}
+                    onClick={() => setPreviewTab("full")}
                     disabled={!activeVariant}
                   >
-                    {t.previewCompressedTab}
+                    {t.previewFullTab}
                   </button>
                   <button
                     type="button"
@@ -625,10 +844,10 @@ export function App() {
                       <button
                         key={variant.jobId}
                         type="button"
-                        className={`variant-pill ${isCurrent ? "active" : ""}`}
+                        className={`variant-pill ${isCurrent && previewTab === "full" ? "active" : ""}`}
                         onClick={() => {
                           setActiveVariantId(variant.jobId);
-                          setPreviewTab("compressed");
+                          setPreviewTab("full");
                         }}
                       >
                         <span>{formatBytes(variant.compressedBytes)}</span>
@@ -642,7 +861,7 @@ export function App() {
                 </div>
               )}
 
-              {activeVariant ? (
+              {previewTab === "full" && activeVariant ? (
                 <div className="metrics-grid">
                   <div className="metric-box">
                     <span className="metric-label">{t.originalSize}</span>
@@ -676,6 +895,47 @@ export function App() {
                     </span>
                   </div>
                 </div>
+              ) : previewTab === "quick" && activeQuickPreview ? (
+                <div className="metrics-grid">
+                  <div className="metric-box">
+                    <span className="metric-label">{t.originalSize}</span>
+                    <span className="metric-value">{formatBytes(videoInfo.sizeBytes)}</span>
+                    <span className="metric-sub">
+                      {videoInfo.width}×{videoInfo.height}
+                    </span>
+                  </div>
+                  <div className="metric-box accent-box">
+                    <span className="metric-label">{t.estimatedSizeLabel}</span>
+                    <span className="metric-value green">
+                      ~{formatBytes(activeQuickPreview.estimatedTotalBytes)}
+                    </span>
+                    <span className="metric-sub">
+                      {activeQuickPreview.width}×{activeQuickPreview.height} •{" "}
+                      {activeQuickPreview.videoBitrateKbps} kbps
+                    </span>
+                  </div>
+                  <div className="metric-box accent-box">
+                    <span className="metric-label">{t.estimatedReductionLabel}</span>
+                    <span className="metric-value green">
+                      -{activeQuickPreview.estimatedReductionPct}%
+                    </span>
+                    <span className="metric-sub">
+                      {t.previewClipBadge}: {formatBytes(activeQuickPreview.previewBytes)}
+                    </span>
+                  </div>
+                  <div className="metric-box">
+                    <span className="metric-label">{t.previewClipBadge}</span>
+                    <span className="metric-value">
+                      {Math.round(activeQuickPreview.clipDurationSecs)}s
+                    </span>
+                    <span className="metric-sub">
+                      {formatDuration(activeQuickPreview.startSecs)} →{" "}
+                      {formatDuration(
+                        activeQuickPreview.startSecs + activeQuickPreview.clipDurationSecs,
+                      )}
+                    </span>
+                  </div>
+                </div>
               ) : (
                 <div className="empty-preview-hint">
                   <strong>{t.noPreviewYetTitle}</strong>
@@ -698,7 +958,7 @@ export function App() {
                 <span>{t.playbackFallbackHint}</span>
               </div>
 
-              {activeVariant && (
+              {previewTab === "full" && activeVariant && (
                 <div className="save-bar">
                   <div className="save-actions">
                     <button
@@ -747,7 +1007,25 @@ export function App() {
         <span>H.264 / AAC • MP4 +faststart</span>
       </footer>
 
-      <HelpModal open={helpOpen} onClose={() => setHelpOpen(false)} t={t} />
+      <HelpModal
+        open={helpOpen}
+        onClose={() => {
+          setHelpOpen(false);
+          setUpToDateNotice(false);
+        }}
+        onCheckUpdates={() => runUpdateCheck(platform, true)}
+        checkingUpdates={checkingUpdates}
+        upToDateNotice={upToDateNotice}
+        t={t}
+      />
+
+      <UpdateModal
+        update={updateModalOpen ? availableUpdate : null}
+        onDownloadAndQuit={handleDownloadAndQuit}
+        onOpenReleasePage={handleOpenReleasePage}
+        onClose={() => setUpdateModalOpen(false)}
+        t={t}
+      />
     </div>
   );
 }

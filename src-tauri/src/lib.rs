@@ -1,18 +1,32 @@
 mod ffmpeg;
 mod models;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
-use crate::models::{CompressionRequest, CompressionResult, FfmpegStatus, VideoInfo};
+use crate::models::{
+    CompressionRequest, CompressionResult, FfmpegStatus, PreviewClipResult, PreviewPresetTarget,
+    VideoInfo,
+};
 
 struct AppState {
     active_jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    preview_cancel: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+#[tauri::command]
+fn get_platform() -> &'static str {
+    std::env::consts::OS
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -25,6 +39,97 @@ async fn inspect_video(app: AppHandle, path: String) -> Result<VideoInfo, String
     tauri::async_runtime::spawn_blocking(move || ffmpeg::probe_video(&app, &path))
         .await
         .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn generate_previews_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    batch_id: String,
+    video_info: VideoInfo,
+    targets: Vec<PreviewPresetTarget>,
+) -> Result<(), String> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut guard = state
+            .preview_cancel
+            .lock()
+            .map_err(|_| "State lock poisoned")?;
+        if let Some(prev) = guard.replace(cancel_flag.clone()) {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let queue = Mutex::new(VecDeque::from(targets));
+        let worker_count = 2usize;
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let app_ref = &app;
+                let info_ref = &video_info;
+                let batch_ref = &batch_id;
+                let queue_ref = &queue;
+                let cancel_ref = &cancel_flag;
+
+                scope.spawn(move || loop {
+                    if cancel_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let next_target = {
+                        let mut q = match queue_ref.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        q.pop_front()
+                    };
+                    let Some(target) = next_target else {
+                        break;
+                    };
+
+                    if let Ok(result) =
+                        ffmpeg::generate_preview_clip(app_ref, info_ref, batch_ref, &target, cancel_ref)
+                    {
+                        if !cancel_ref.load(Ordering::Relaxed) {
+                            let _ = app_ref.emit("preview-ready", result);
+                        }
+                    }
+                });
+            }
+        });
+
+        if !cancel_flag.load(Ordering::Relaxed) {
+            let _ = app.emit("preview-batch-done", batch_id);
+        }
+    })
+    .await
+    .map_err(|e| format!("Preview task failed: {e}"))?;
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn generate_single_preview(
+    app: AppHandle,
+    batch_id: String,
+    video_info: VideoInfo,
+    target: PreviewPresetTarget,
+) -> Result<PreviewClipResult, String> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    tauri::async_runtime::spawn_blocking(move || {
+        ffmpeg::generate_preview_clip(&app, &video_info, &batch_id, &target, &cancel_flag)
+    })
+    .await
+    .map_err(|e| format!("Single preview task failed: {e}"))?
+}
+
+#[tauri::command]
+fn cancel_previews(state: State<'_, AppState>) {
+    if let Ok(mut guard) = state.preview_cancel.lock() {
+        if let Some(flag) = guard.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 #[tauri::command]
@@ -102,12 +207,18 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState {
             active_jobs: Mutex::new(HashMap::new()),
+            preview_cancel: Mutex::new(None),
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
+            get_platform,
+            quit_app,
             check_ffmpeg,
             inspect_video,
+            generate_previews_batch,
+            generate_single_preview,
+            cancel_previews,
             compress_video_job,
             cancel_compression_job,
             save_compressed_file,

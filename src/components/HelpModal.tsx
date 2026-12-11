@@ -1,13 +1,34 @@
-import { HelpCircle, Mail, User, Calendar, Tag, X, Sparkles, CheckCircle2 } from "lucide-react";
+import {
+  HelpCircle,
+  Mail,
+  User,
+  Calendar,
+  Tag,
+  X,
+  Sparkles,
+  CheckCircle2,
+  RefreshCw,
+} from "lucide-react";
 import { Translations } from "../i18n/types";
+import { APP_RELEASE_DATE, APP_VERSION } from "../utils/updater";
 
 interface HelpModalProps {
   open: boolean;
   onClose: () => void;
+  onCheckUpdates: () => void;
+  checkingUpdates: boolean;
+  upToDateNotice: boolean;
   t: Translations;
 }
 
-export function HelpModal({ open, onClose, t }: HelpModalProps) {
+export function HelpModal({
+  open,
+  onClose,
+  onCheckUpdates,
+  checkingUpdates,
+  upToDateNotice,
+  t,
+}: HelpModalProps) {
   if (!open) return null;
 
   return (
@@ -70,21 +91,33 @@ export function HelpModal({ open, onClose, t }: HelpModalProps) {
                 <Tag size={15} />
                 <div>
                   <span className="about-label">{t.versionLabel}</span>
-                  <strong>0.1.0</strong>
+                  <strong>{APP_VERSION}</strong>
                 </div>
               </div>
               <div className="about-item">
                 <Calendar size={15} />
                 <div>
                   <span className="about-label">{t.releaseDateLabel}</span>
-                  <strong>2026-12-11</strong>
+                  <strong>{APP_RELEASE_DATE}</strong>
                 </div>
               </div>
             </div>
           </section>
         </div>
 
-        <div className="modal-footer">
+        <div className="modal-footer help-footer">
+          <div className="help-update-row">
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={onCheckUpdates}
+              disabled={checkingUpdates}
+            >
+              <RefreshCw size={14} className={checkingUpdates ? "spin" : ""} />
+              <span>{checkingUpdates ? t.checkingUpdates : t.checkUpdatesButton}</span>
+            </button>
+            {upToDateNotice && <span className="up-to-date-text">{t.upToDateMessage}</span>}
+          </div>
           <button type="button" className="btn-primary" onClick={onClose}>
             {t.closeButton}
           </button>

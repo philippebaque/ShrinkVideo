@@ -11,8 +11,8 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::models::{
-    CompressionProgress, CompressionRequest, CompressionResult, FfmpegStatus, SizePreset,
-    VideoInfo,
+    CompressionProgress, CompressionRequest, CompressionResult, FfmpegStatus, PreviewClipResult,
+    PreviewPresetTarget, SizePreset, VideoInfo,
 };
 
 const MIB: f64 = 1024.0 * 1024.0;
@@ -920,6 +920,175 @@ pub fn compress_video(
     })
 }
 
+pub fn compute_preview_window(duration_secs: f64) -> (f64, f64) {
+    if duration_secs <= 0.0 {
+        return (0.0, 10.0);
+    }
+    if duration_secs <= 12.0 {
+        return (0.0, duration_secs.min(10.0));
+    }
+    let start = (duration_secs * 0.15).min((duration_secs - 10.0).max(0.0));
+    let start_rounded = (start * 10.0).round() / 10.0;
+    (start_rounded, 10.0)
+}
+
+pub fn generate_preview_clip(
+    app: &AppHandle,
+    info: &VideoInfo,
+    batch_id: &str,
+    target: &PreviewPresetTarget,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<PreviewClipResult, String> {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err("CANCELLED".to_string());
+    }
+
+    let status = locate_binaries(Some(app));
+    let ffmpeg_str = status
+        .ffmpeg_path
+        .ok_or_else(|| "FFMPEG_MISSING: ffmpeg binary not found".to_string())?;
+    let ffmpeg_path = Path::new(&ffmpeg_str);
+
+    let (video_kbps, audio_kbps) =
+        compute_bitrates(target.target_size_mb, info.duration_secs, info.has_audio);
+    let src_short = info.width.min(info.height);
+    let max_h = target
+        .max_height
+        .unwrap_or_else(|| recommend_max_height(video_kbps, src_short));
+    let (out_w, out_h) = compute_output_dimensions(info.width, info.height, max_h);
+    let (start_secs, clip_duration_secs) = compute_preview_window(info.duration_secs);
+
+    let work_dir = temp_workspace_dir().join("previews");
+    fs::create_dir_all(&work_dir)
+        .map_err(|e| format!("Cannot create preview directory: {e}"))?;
+
+    let preview_path = work_dir.join(format!("{}_{}.mp4", batch_id, target.preset_id));
+    let vf_arg = format!("scale={out_w}:{out_h},setsar=1");
+    let video_bitrate_str = format!("{video_kbps}k");
+    let maxrate_str = format!("{}k", (video_kbps as f64 * 1.45) as u64);
+    let bufsize_str = format!("{}k", video_kbps * 2);
+    let audio_bitrate_str = format!("{audio_kbps}k");
+
+    let mut args = vec![
+        "-y".to_string(),
+        "-ss".to_string(),
+        format!("{start_secs:.2}"),
+        "-i".to_string(),
+        info.path.clone(),
+        "-t".to_string(),
+        format!("{clip_duration_secs:.2}"),
+        "-vf".to_string(),
+        vf_arg,
+        "-c:v".to_string(),
+        "libx264".to_string(),
+        "-profile:v".to_string(),
+        "high".to_string(),
+        "-level".to_string(),
+        "4.1".to_string(),
+        "-preset".to_string(),
+        "veryfast".to_string(),
+        "-b:v".to_string(),
+        video_bitrate_str,
+        "-maxrate".to_string(),
+        maxrate_str,
+        "-bufsize".to_string(),
+        bufsize_str,
+        "-pix_fmt".to_string(),
+        "yuv420p".to_string(),
+    ];
+
+    if info.has_audio && audio_kbps > 0 {
+        args.extend([
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            audio_bitrate_str,
+            "-ac".to_string(),
+            "2".to_string(),
+        ]);
+    } else {
+        args.push("-an".to_string());
+    }
+
+    args.extend([
+        "-movflags".to_string(),
+        "+faststart".to_string(),
+        preview_path.to_string_lossy().to_string(),
+    ]);
+
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    configure_command(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start ffmpeg preview: {e}"))?;
+
+    loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&preview_path);
+            return Err("CANCELLED".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(exit_status)) => {
+                if !exit_status.success() {
+                    let _ = fs::remove_file(&preview_path);
+                    return Err(format!("ffmpeg preview exited with status {exit_status}"));
+                }
+                break;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(60)),
+            Err(e) => {
+                let _ = fs::remove_file(&preview_path);
+                return Err(format!("Error waiting for preview ffmpeg: {e}"));
+            }
+        }
+    }
+
+    let preview_bytes = fs::metadata(&preview_path)
+        .map_err(|e| format!("Preview file missing: {e}"))?
+        .len();
+
+    let safe_clip = clip_duration_secs.max(0.5);
+    let safe_total = info.duration_secs.max(safe_clip);
+    let extrapolated = ((preview_bytes as f64) * (safe_total / safe_clip)) as u64;
+    let target_bytes = (target.target_size_mb as f64 * MIB) as u64;
+    // Blend target size with observed 10s sample extrapolation for a realistic full-video estimate
+    let estimated_total_bytes = if extrapolated > 0 {
+        ((extrapolated as f64 * 0.4) + (target_bytes as f64 * 0.6)) as u64
+    } else {
+        target_bytes
+    };
+
+    let estimated_reduction_pct = if info.size_bytes > 0 {
+        ((1.0 - (estimated_total_bytes as f64 / info.size_bytes as f64)) * 100.0 * 10.0).round()
+            / 10.0
+    } else {
+        0.0
+    }
+    .clamp(0.0, 99.9);
+
+    Ok(PreviewClipResult {
+        batch_id: batch_id.to_string(),
+        preset_id: target.preset_id.clone(),
+        target_size_mb: target.target_size_mb,
+        preview_path: preview_path.to_string_lossy().to_string(),
+        preview_bytes,
+        estimated_total_bytes,
+        estimated_reduction_pct,
+        start_secs,
+        clip_duration_secs,
+        width: out_w,
+        height: out_h,
+        video_bitrate_kbps: video_kbps,
+        audio_bitrate_kbps: audio_kbps,
+    })
+}
+
 fn cleanup_passlogs(work_dir: &Path, job_id: &str) {
     let prefix = format!("passlog_{job_id}");
     if let Ok(entries) = fs::read_dir(work_dir) {
@@ -976,5 +1145,12 @@ mod tests {
     fn test_parse_fps() {
         assert!((parse_fps("30000/1001") - 29.97).abs() < 0.01);
         assert!((parse_fps("60/1") - 60.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_compute_preview_window() {
+        assert_eq!(compute_preview_window(6.5), (0.0, 6.5));
+        assert_eq!(compute_preview_window(120.0), (18.0, 10.0));
+        assert_eq!(compute_preview_window(15.0), (2.3, 10.0));
     }
 }

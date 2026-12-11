@@ -38,6 +38,22 @@ export interface VideoInfo {
   presets: SizePreset[];
 }
 
+export interface PreviewClipResult {
+  batchId: string;
+  presetId: string;
+  targetSizeMb: number;
+  previewPath: string;
+  previewBytes: number;
+  estimatedTotalBytes: number;
+  estimatedReductionPct: number;
+  startSecs: number;
+  clipDurationSecs: number;
+  width: number;
+  height: number;
+  videoBitrateKbps: number;
+  audioBitrateKbps: number;
+}
+
 export interface CompressionProgress {
   jobId: string;
   phase: "analyzing" | "encoding" | "done";
@@ -70,4 +86,13 @@ export interface CompressionResult {
   twoPass: boolean;
   thumbnailDataUrl: string | null;
   savedPath?: string;
+}
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  releaseUrl: string;
+  downloadUrl: string;
+  releaseNotes: string;
+  publishedAt: string;
 }
