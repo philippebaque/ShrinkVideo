@@ -5,7 +5,7 @@ English | [Français](README.fr.md) | [Deutsch](README.de.md) | [Español](READM
 A cross-platform desktop app built with **Rust** and **Tauri** to shrink oversized 4K and bulky videos (2 GB+) down to manageable MP4 files (tens or hundreds of MB), ideal for POD encoding and web sharing.
 
 - **Author:** Philippe BAQUÉ (`philippe@baque.fr`)
-- **Version:** `0.3.0`
+- **Version:** `0.3.1`
 - **Creation date:** `2026-12-11`
 
 ## Features

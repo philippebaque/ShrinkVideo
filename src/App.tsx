@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -360,11 +360,11 @@ export function App() {
 
   // Synchronized side-by-side playback controls
   const quickCompressedSrc = useMemo(() => {
-    return activeQuickPreview ? convertFileSrc(activeQuickPreview.previewPath) : "";
+    return activeQuickPreview?.mediaUrl ?? "";
   }, [activeQuickPreview]);
 
   const quickOriginalSrc = useMemo(() => {
-    return originalPreview ? convertFileSrc(originalPreview.previewPath) : "";
+    return originalPreview?.mediaUrl ?? "";
   }, [originalPreview]);
 
   // Keep audio muted appropriately to prevent echo
@@ -592,10 +592,10 @@ export function App() {
 
   const singleVideoSrc = useMemo(() => {
     if (previewTab === "full" && activeVariant) {
-      return convertFileSrc(activeVariant.outputPath);
+      return activeVariant.mediaUrl;
     }
     if (videoInfo) {
-      return convertFileSrc(videoInfo.path);
+      return videoInfo.mediaUrl;
     }
     return "";
   }, [previewTab, activeVariant, videoInfo]);

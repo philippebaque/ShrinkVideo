@@ -513,6 +513,7 @@ pub fn probe_video(app: &AppHandle, input_path: &str) -> Result<VideoInfo, Strin
 
     Ok(VideoInfo {
         path: input_path.to_string(),
+        media_url: String::new(),
         file_name,
         size_bytes,
         duration_secs: final_duration,
@@ -904,6 +905,7 @@ pub fn compress_video(
         target_size_mb: req.target_size_mb,
         input_path: req.input_path,
         output_path: output_path.to_string_lossy().to_string(),
+        media_url: String::new(),
         suggested_file_name,
         original_bytes: info.size_bytes,
         compressed_bytes,
@@ -1044,6 +1046,7 @@ pub fn generate_original_preview_clip(
     Ok(OriginalPreviewResult {
         batch_id: batch_id.to_string(),
         preview_path: preview_path.to_string_lossy().to_string(),
+        media_url: String::new(),
         start_secs,
         clip_duration_secs,
         width: out_w,
@@ -1165,6 +1168,7 @@ pub fn generate_preview_clip(
         preset_id: target.preset_id.clone(),
         target_size_mb: target.target_size_mb,
         preview_path: preview_path.to_string_lossy().to_string(),
+        media_url: String::new(),
         preview_bytes,
         estimated_total_bytes,
         estimated_reduction_pct,

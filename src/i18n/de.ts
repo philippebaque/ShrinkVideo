@@ -103,7 +103,7 @@ export const de: Translations = {
   versionLabel: "Version",
   releaseDateLabel: "Erstellungsdatum",
   closeButton: "Schließen",
-  footerMeta: "Autor: Philippe BAQUÉ (philippe@baque.fr) • Version 0.3.0 • 2026-12-11",
+  footerMeta: "Autor: Philippe BAQUÉ (philippe@baque.fr) • Version 0.3.1 • 2026-12-11",
   checkUpdatesButton: "Nach Updates suchen",
   checkingUpdates: "Suche läuft…",
   upToDateMessage: "Sie verwenden die neueste Version.",

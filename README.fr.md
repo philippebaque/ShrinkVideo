@@ -5,7 +5,7 @@
 Application multiplateforme réalisée en **Rust** et **Tauri** pour compresser vos vidéos volumineuses (2 Go+ en 4K ou formats lourds) vers des fichiers MP4 de quelques dizaines ou centaines de Mo, adaptés à l'envoi et l'encodage sur **POD**.
 
 - **Auteur :** Philippe BAQUÉ (`philippe@baque.fr`)
-- **Version :** `0.3.0`
+- **Version :** `0.3.1`
 - **Date de création :** `2026-12-11`
 
 ## Fonctionnalités

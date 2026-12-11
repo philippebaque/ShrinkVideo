@@ -23,6 +23,7 @@ export interface SizePreset {
 
 export interface VideoInfo {
   path: string;
+  mediaUrl: string;
   fileName: string;
   sizeBytes: number;
   durationSecs: number;
@@ -41,6 +42,7 @@ export interface VideoInfo {
 export interface OriginalPreviewResult {
   batchId: string;
   previewPath: string;
+  mediaUrl: string;
   startSecs: number;
   clipDurationSecs: number;
   width: number;
@@ -52,6 +54,7 @@ export interface PreviewClipResult {
   presetId: string;
   targetSizeMb: number;
   previewPath: string;
+  mediaUrl: string;
   previewBytes: number;
   estimatedTotalBytes: number;
   estimatedReductionPct: number;
@@ -81,6 +84,7 @@ export interface CompressionResult {
   targetSizeMb: number;
   inputPath: string;
   outputPath: string;
+  mediaUrl: string;
   suggestedFileName: string;
   originalBytes: number;
   compressedBytes: number;

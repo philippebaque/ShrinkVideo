@@ -1,4 +1,5 @@
 mod ffmpeg;
+mod media_server;
 mod models;
 
 use std::collections::{HashMap, VecDeque};
@@ -9,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, State};
 
+use crate::media_server::MediaServer;
 use crate::models::{
     CompressionRequest, CompressionResult, FfmpegStatus, PreviewClipResult, PreviewPresetTarget,
     VideoInfo,
@@ -35,16 +37,29 @@ fn check_ffmpeg(app: AppHandle) -> FfmpegStatus {
 }
 
 #[tauri::command]
-async fn inspect_video(app: AppHandle, path: String) -> Result<VideoInfo, String> {
-    tauri::async_runtime::spawn_blocking(move || ffmpeg::probe_video(&app, &path))
+fn get_media_url(server: State<'_, Arc<MediaServer>>, path: String) -> String {
+    server.register_path(Path::new(&path))
+}
+
+#[tauri::command]
+async fn inspect_video(
+    app: AppHandle,
+    server: State<'_, Arc<MediaServer>>,
+    path: String,
+) -> Result<VideoInfo, String> {
+    let media_server = server.inner().clone();
+    let mut info = tauri::async_runtime::spawn_blocking(move || ffmpeg::probe_video(&app, &path))
         .await
-        .map_err(|e| format!("Task join error: {e}"))?
+        .map_err(|e| format!("Task join error: {e}"))??;
+    info.media_url = media_server.register_path(Path::new(&info.path));
+    Ok(info)
 }
 
 #[tauri::command]
 async fn generate_previews_batch(
     app: AppHandle,
     state: State<'_, AppState>,
+    server: State<'_, Arc<MediaServer>>,
     batch_id: String,
     video_info: VideoInfo,
     targets: Vec<PreviewPresetTarget>,
@@ -60,6 +75,7 @@ async fn generate_previews_batch(
         }
     }
 
+    let media_server = server.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         enum PreviewTask {
             Original,
@@ -67,8 +83,6 @@ async fn generate_previews_batch(
         }
 
         let mut tasks: Vec<PreviewTask> = Vec::with_capacity(targets.len() + 1);
-        // Put original reference clip and first (recommended) compressed preset at the front
-        // so both side-by-side players become ready immediately in parallel
         let mut iter = targets.into_iter();
         if let Some(first) = iter.next() {
             tasks.push(PreviewTask::Compressed(first));
@@ -88,6 +102,7 @@ async fn generate_previews_batch(
                 let batch_ref = &batch_id;
                 let queue_ref = &queue;
                 let cancel_ref = &cancel_flag;
+                let server_ref = &media_server;
 
                 scope.spawn(move || loop {
                     if cancel_ref.load(Ordering::Relaxed) {
@@ -106,19 +121,23 @@ async fn generate_previews_batch(
 
                     match task {
                         PreviewTask::Original => {
-                            if let Ok(orig) = ffmpeg::generate_original_preview_clip(
+                            if let Ok(mut orig) = ffmpeg::generate_original_preview_clip(
                                 app_ref, info_ref, batch_ref, cancel_ref,
                             ) {
                                 if !cancel_ref.load(Ordering::Relaxed) {
+                                    orig.media_url =
+                                        server_ref.register_path(Path::new(&orig.preview_path));
                                     let _ = app_ref.emit("original-preview-ready", orig);
                                 }
                             }
                         }
                         PreviewTask::Compressed(target) => {
-                            if let Ok(result) = ffmpeg::generate_preview_clip(
+                            if let Ok(mut result) = ffmpeg::generate_preview_clip(
                                 app_ref, info_ref, batch_ref, &target, cancel_ref,
                             ) {
                                 if !cancel_ref.load(Ordering::Relaxed) {
+                                    result.media_url =
+                                        server_ref.register_path(Path::new(&result.preview_path));
                                     let _ = app_ref.emit("preview-ready", result);
                                 }
                             }
@@ -141,16 +160,20 @@ async fn generate_previews_batch(
 #[tauri::command]
 async fn generate_single_preview(
     app: AppHandle,
+    server: State<'_, Arc<MediaServer>>,
     batch_id: String,
     video_info: VideoInfo,
     target: PreviewPresetTarget,
 ) -> Result<PreviewClipResult, String> {
+    let media_server = server.inner().clone();
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    tauri::async_runtime::spawn_blocking(move || {
+    let mut result = tauri::async_runtime::spawn_blocking(move || {
         ffmpeg::generate_preview_clip(&app, &video_info, &batch_id, &target, &cancel_flag)
     })
     .await
-    .map_err(|e| format!("Single preview task failed: {e}"))?
+    .map_err(|e| format!("Single preview task failed: {e}"))??;
+    result.media_url = media_server.register_path(Path::new(&result.preview_path));
+    Ok(result)
 }
 
 #[tauri::command]
@@ -166,6 +189,7 @@ fn cancel_previews(state: State<'_, AppState>) {
 async fn compress_video_job(
     app: AppHandle,
     state: State<'_, AppState>,
+    server: State<'_, Arc<MediaServer>>,
     request: CompressionRequest,
 ) -> Result<CompressionResult, String> {
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -174,6 +198,7 @@ async fn compress_video_job(
         jobs.insert(request.job_id.clone(), cancel_flag.clone());
     }
 
+    let media_server = server.inner().clone();
     let job_id = request.job_id.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         ffmpeg::compress_video(&app, request, cancel_flag)
@@ -185,7 +210,10 @@ async fn compress_video_job(
         jobs.remove(&job_id);
     }
 
-    result
+    result.map(|mut res| {
+        res.media_url = media_server.register_path(Path::new(&res.output_path));
+        res
+    })
 }
 
 #[tauri::command]
@@ -234,17 +262,23 @@ fn cleanup_temp_workspace() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let media_server = Arc::new(
+        MediaServer::start().expect("failed to start local media streaming server"),
+    );
+
     tauri::Builder::default()
         .manage(AppState {
             active_jobs: Mutex::new(HashMap::new()),
             preview_cancel: Mutex::new(None),
         })
+        .manage(media_server)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             get_platform,
             quit_app,
             check_ffmpeg,
+            get_media_url,
             inspect_video,
             generate_previews_batch,
             generate_single_preview,

@@ -14,6 +14,8 @@ pub struct FfmpegStatus {
 #[serde(rename_all = "camelCase")]
 pub struct VideoInfo {
     pub path: String,
+    #[serde(default)]
+    pub media_url: String,
     pub file_name: String,
     pub size_bytes: u64,
     pub duration_secs: f64,
@@ -57,6 +59,8 @@ pub struct PreviewPresetTarget {
 pub struct OriginalPreviewResult {
     pub batch_id: String,
     pub preview_path: String,
+    #[serde(default)]
+    pub media_url: String,
     pub start_secs: f64,
     pub clip_duration_secs: f64,
     pub width: u32,
@@ -70,6 +74,8 @@ pub struct PreviewClipResult {
     pub preset_id: String,
     pub target_size_mb: u64,
     pub preview_path: String,
+    #[serde(default)]
+    pub media_url: String,
     pub preview_bytes: u64,
     pub estimated_total_bytes: u64,
     pub estimated_reduction_pct: f64,
@@ -115,6 +121,8 @@ pub struct CompressionResult {
     pub target_size_mb: u64,
     pub input_path: String,
     pub output_path: String,
+    #[serde(default)]
+    pub media_url: String,
     pub suggested_file_name: String,
     pub original_bytes: u64,
     pub compressed_bytes: u64,
