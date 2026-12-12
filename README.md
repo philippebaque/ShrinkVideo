@@ -23,7 +23,7 @@ Installers are available on [GitHub Releases](https://github.com/philippebaque/S
 
 - **macOS** (Universal Apple Silicon + Intel): `.dmg` or via Homebrew:
   ```bash
-  brew install --cask --no-quarantine philippebaque/tap/shrinkvideo
+  brew install --cask philippebaque/tap/shrinkvideo
   ```
 - **Windows** (x64): `.msi`, `.exe`, and portable `.zip` (FFmpeg bundled).
 - **Linux** (x64): `.AppImage`, `.deb`, `.rpm` (FFmpeg bundled).
